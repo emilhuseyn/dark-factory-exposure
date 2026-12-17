@@ -108,7 +108,7 @@ def _play_and_export(url, seed, days_played, **kw):
                 "x4-yank").status_code == 200
     assert post("/yanks", world.feed, {"ecosystem": "heron", "package": "x4pkg", "version": "1.0", "day": day},
                 "x4-yank-again").status_code == 409
-    assert post("/freezes", world.ops, {"deployment_id": dep, "from": day + 1, "until": day + 2, "day": day},
+    assert post("/freezes", world.ops, {"deployment_id": dep, "from": day + 500, "until": day + 501, "day": day},
                 "x4-freeze").status_code == 201
     assert post("/freezes", world.ops, {"deployment_id": "no-such", "from": day, "until": day, "day": day},
                 "x4-freeze-404").status_code == 404

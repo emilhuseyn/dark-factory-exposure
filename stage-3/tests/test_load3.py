@@ -50,16 +50,16 @@ def history():
     deps = [d["deployment_id"] for d in body["deployments"]]
     for day in range(DAYS):
         items = []
-        # about a third of the deployments are rescanned each day, with a few packages changed
-        for d in r.sample(deps, DEPS // 3):
-            cur = running.setdefault(d, {})
-            if not cur:
-                for eco, name in r.sample(pk, PERDEP):
-                    cur[(eco, name)] = vtext(eco, r.randrange(VERS))
-            else:
-                for key in r.sample(sorted(cur), 3):
+        if day == 0:        # every deployment runs 30 packages from the start
+            for d in deps:
+                running[d] = {key: vtext(key[0], r.randrange(VERS)) for key in r.sample(pk, PERDEP)}
+                items.append((d, [(e, p, v) for (e, p), v in running[d].items()]))
+        else:               # as in the world: a few percent of the deployments change a package or two each day
+            for d in r.sample(deps, max(1, DEPS // 25)):
+                cur = running[d]
+                for key in r.sample(sorted(cur), 2):
                     cur[key] = vtext(key[0], r.randrange(VERS))
-            items.append((d, [(e, p, v) for (e, p), v in cur.items()]))
+                items.append((d, [(e, p, v) for (e, p), v in cur.items()]))
         for res in parallel(lambda c, x: c.scan_items(x[0], x[1], day), items):
             assert res.status == 200, res
         for a in per_day.get(day, ()):
@@ -69,7 +69,7 @@ def history():
         if day % 11 == 5:
             eco, name = r.choice(pk)
             s.yank(name, vtext(eco, r.randrange(VERS)), day, ecosystem=eco).expect(200)
-        s.plan(day, 18 if day % 7 < 5 else 6).expect(201) if day % 10 == 0 else None
+        s.plan(day, 18 if day % 7 < 5 else 6).expect(201)
     yield {"svc": s, "deps": deps, "pk": pk, "rng": r}
     s.close()
 
