@@ -189,7 +189,7 @@ def test_A2_nothing_later_is_visible_in_the_past(fresh):
 
 # ---- A1 validation -----------------------------------------------------------------------------------
 
-BAD_AS_OF = ["-1", "abc", "", "1.5", "1e1", "0x3", "null", "true", "99999"]
+BAD_AS_OF = ["-1", "abc", "", "1.5", "1.0", "1e1", "+1", "+3", " 3", "3 ", "0x3", "null", "true", "99999", "٣"]
 
 
 @pytest.mark.parametrize("value", BAD_AS_OF)
@@ -300,3 +300,38 @@ def test_A6_past_reads_do_not_change_state_or_the_day(svc):
     for d in range(0, 46, 5):
         battery(svc, [d])
     assert (svc.export().expect(200), svc.highest_day()) == before
+
+
+def test_S3_6_an_exposure_opened_and_closed_on_the_same_day_is_not_listed(fresh):
+    for v in ("1.0.0", "1.2.0"):
+        fresh.release("libz", v, 0).expect(201)
+    fresh.advisory("A1", "libz", [rng("1.0.0", "1.2.0")], 75, 120, 0).expect(201)
+    fresh.scan("d1", {"libz": "1.0.0"}, 3).expect(200)                  # opens on day 3 ...
+    fresh.scan("d1", {"libz": "1.2.0"}, 3).expect(200)                  # ... and closes the same day
+    fresh.release("tick", "1.0.0", 6).expect(201)
+    assert exposures_at(fresh, 3) == []
+    assert summary_at(fresh, 3).expect(200)["open_exposures"] == 0
+    assert deployment_at(fresh, "d1", 3).expect(200)["deployment"]["packages"][0]["version"] == "1.2.0"
+
+
+def test_S3_6_a_flag_sent_on_the_day_counts_and_refused_requests_leave_no_trace(fresh):
+    fresh.release("libz", "1.0.0", 0).expect(201)
+    fresh.advisory("A1", "libz", [rng(None, None)], 50, 120, 0).expect(201)
+    fresh.scan("d1", {"libz": "1.0.0"}, 1).expect(200)
+    fresh.exploit("A1", 5).expect(200)
+    fresh.exploit("A1", 7).expect(409)                                   # refused: no trace
+    fresh.scan("d1", {"ghost": "1.0.0"}, 8).expect(409)                  # refused: no trace
+    fresh.release("tick", "1.0.0", 9).expect(201)
+    assert [e["exploited"] for e in exposures_at(fresh, 4)] == [False]
+    assert [e["exploited"] for e in exposures_at(fresh, 5)] == [True]
+    assert deployment_at(fresh, "d1", 8).expect(200)["deployment"]["last_scan_day"] == 1
+
+
+def test_S3_5_a_team_may_read_the_past_of_exposures_and_own_deployments_not_the_summary(fresh):
+    history(fresh)
+    assert len(fresh.all_exposures(T1, as_of=12)) == 1
+    assert fresh.all_exposures(T2, as_of=12) == []
+    assert deployment_at(fresh, "d1", 12, T1).status == 200
+    deployment_at(fresh, "d1", 12, T2).expect(404, "not_found")
+    summary_at(fresh, 12, T1).expect(403, "forbidden")
+    summary_at(fresh, "bad", T1).expect(403, "forbidden")                 # 403 first

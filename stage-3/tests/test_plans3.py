@@ -281,3 +281,29 @@ def test_PL1_PL2_PL4_random_worlds_obey_rule_3_and_rule_4_by_sets(fresh, seed):
     for day, slots in enumerate((r.choice((0, 1, 2, 3, 4, 6, 9)), r.choice((2, 3, 5, 12)))):
         plan = fresh.plan(day, slots).expect(201)["plan"]
         check_plan3(plan, day, slots, releases, deployments, advisories)
+
+
+def test_S3_10_a_requirement_on_a_never_released_package_never_holds(fresh):
+    deps_fleet(fresh, 1)
+    publish(fresh, [("wren", "app", "1.0.0", []), ("wren", "app", "2.0.0", [req("ghost", "1.0.0", None)])])
+    fresh.adv("A1", "wren", "app", [rng(None, "2.0.0")], 90, 900, 0).expect(201)
+    fresh.scan_items("x1", [("wren", "app", "1.0.0")]).expect(200)
+    assert fresh.plan(0, 9).expect(201)["plan"]["upgrades"] == []        # app 2.0.0 requires a package that cannot run
+
+
+def test_S3_2_requirements_on_an_upgraded_package_come_from_new_releases_too(fresh):
+    """`api` can only move to 2.0.0, whose release requires libz in [2.0.0, None): the NEW release's requirement
+    binds libz's move, so libz 1.5.0 is no partner for api 2.0.0."""
+    deps_fleet(fresh, 1)
+    rel = publish(fresh, [("wren", "libz", "1.0.0", []), ("wren", "libz", "1.5.0", []), ("wren", "libz", "2.0.0", []),
+                          ("wren", "api", "1.0.0", []), ("wren", "api", "2.0.0", [req("libz", "2.0.0", None)])])
+    fresh.adv("A1", "wren", "libz", [rng(None, "1.5.0")], 90, 900, 0).expect(201)
+    fresh.adv("A2", "wren", "api", [rng(None, "2.0.0")], 90, 900, 0).expect(201)
+    fresh.scan_items("x1", [("wren", "libz", "1.0.0"), ("wren", "api", "1.0.0")]).expect(200)
+    deployments = {"x1": {"windows": ALL, "running": {("wren", "libz"): "1.0.0", ("wren", "api"): "1.0.0"}}}
+    advisories = [("A1", "wren", "libz", [rng(None, "1.5.0")]), ("A2", "wren", "api", [rng(None, "2.0.0")])]
+    plan = fresh.plan(0, 9).expect(201)["plan"]
+    check_plan3(plan, 0, 9, rel, deployments, advisories)
+    ups = ups_of(plan)
+    assert ("x1", "api", "2.0.0") not in ups or ("x1", "libz", "2.0.0") in ups
+    assert ("x1", "libz", "1.5.0") not in ups or ("x1", "api", "2.0.0") not in ups
