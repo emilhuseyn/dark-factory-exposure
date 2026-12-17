@@ -1,0 +1,5 @@
+tests
+devtools
+**/__pycache__
+*.md
+!RUN.md
