@@ -121,7 +121,7 @@ def test_L15_range_validation_accepts_ordered_pair(fresh):
 def test_L25_release_response_and_duplicates(fresh):
     """§6: 201 {"release": {...}}; same package+version again → 409 already_released."""
     j = fresh.release("libz", "1.2.0", 4).expect(201)
-    assert j == {"release": {"package": "libz", "version": "1.2.0", "day": 4}}
+    assert j == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 4}}
     fresh.release("libz", "1.2.0", 4).expect(409, "already_released")
     fresh.release("libz", "1.2.0", 9).expect(409, "already_released")          # day does not matter
     fresh.release("libz", "1.2.1", 9).expect(201)
@@ -143,7 +143,7 @@ def test_L26_advisory_response_record(fresh):
     """§7: 201 with the full record; published_day = day; exploited_day null."""
     ranges = [rng("1.0.0", "1.2.0"), rng(None, "0.5.0")]
     r = fresh.advisory("A1", "libz", ranges, 75, 120, 3).expect(201)
-    assert r == {"advisory": {"advisory_id": "A1", "package": "libz", "ranges": ranges,
+    assert r == {"advisory": {"advisory_id": "A1", "ecosystem": "plain", "package": "libz", "ranges": ranges,
                               "severity": 75, "likelihood": 120, "published_day": 3,
                               "exploited_day": None}}
     g = fresh.get_advisory("A1").expect(200)
@@ -209,11 +209,11 @@ def test_L30_scan_replaces_everything(seeded):
     r = seeded.scan("d1", [{"package": "zlib2", "version": "2.0.0"}, {"package": "libz", "version": "1.0.0"}],
                     4).expect(200)
     d = r["deployment"]
-    assert d["packages"] == [{"package": "libz", "version": "1.0.0"},
-                             {"package": "zlib2", "version": "2.0.0"}]       # package order
+    assert d["packages"] == [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"},
+                             {"ecosystem": "plain", "package": "zlib2", "version": "2.0.0"}]       # package order
     assert d["last_scan_day"] == 4 and d["deployment_id"] == "d1" and d["team_id"] == "t1"
     r = seeded.scan("d1", {"aaa": "1.0.0"}, 5).expect(200)["deployment"]
-    assert r["packages"] == [{"package": "aaa", "version": "1.0.0"}] and r["last_scan_day"] == 5
+    assert r["packages"] == [{"ecosystem": "plain", "package": "aaa", "version": "1.0.0"}] and r["last_scan_day"] == 5
     assert seeded.deployment("d1").expect(200)["deployment"] == r
     r = seeded.scan("d1", [], 6).expect(200)["deployment"]
     assert r["packages"] == [] and r["last_scan_day"] == 6
@@ -234,7 +234,7 @@ def test_L30_scan_unknown_release_changes_nothing(seeded):
     seeded.scan("d1", {"libz": "1.1.0", "ghost": "1.0.0"}, 2).expect(409, "unknown_release")
     seeded.scan("d1", {"libz": "9.9.9"}, 2).expect(409, "unknown_release")
     d = seeded.deployment("d1").expect(200)["deployment"]
-    assert d["packages"] == [{"package": "libz", "version": "1.0.0"}] and d["last_scan_day"] == 1
+    assert d["packages"] == [{"ecosystem": "plain", "package": "libz", "version": "1.0.0"}] and d["last_scan_day"] == 1
     assert seeded.highest_day() == 1                      # refusals do not raise the day
 
 
@@ -543,7 +543,7 @@ def test_L35_exposure_opened_after_exploit_is_exploited(seeded):
 def test_L35_exposure_record_exact_fields(seeded):
     seeded.scan("d1", {"libz": "1.0.0"}, 4).expect(200)
     j = seeded.exposures().expect(200)
-    assert j == {"exposures": [{"deployment_id": "d1", "advisory_id": "A1", "package": "libz",
+    assert j == {"exposures": [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
                                 "version": "1.0.0", "opened_day": 4, "fix_by": 34,
                                 "exploited": False, "overdue": False}], "has_more": False}
 

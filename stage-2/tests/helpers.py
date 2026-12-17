@@ -244,3 +244,90 @@ def check_rules(plan: dict, day: int, slots: int, windows: dict, running: dict, 
                 closers = [v for v in releases.get(p, ()) if V(v) > V(ver) and not inside(v, ranges)]
                 assert not closers, (f"{len(ups)} < {slots} upgrades yet {d} {p} {ver} could "
                                      f"move to {closers}")
+
+
+# ---- stage 2 ----------------------------------------------------------------------------------
+
+def _yank(self, package, version, day, ecosystem=None, token=FEED, key=AUTO, **extra) -> R:
+    body = {"package": package, "version": version, "day": day, **extra}
+    if ecosystem is not None:
+        body["ecosystem"] = ecosystem
+    return self.call("POST", "/yanks", token, body, key=key)
+
+
+def _freeze(self, deployment_id, start, until, day, token=OPS, key=AUTO, **extra) -> R:
+    return self.call("POST", "/freezes", token, {"deployment_id": deployment_id, "from": start,
+                                                   "until": until, "day": day, **extra}, key=key)
+
+
+def _scan_items(self, dep, items, day=0, token=SCAN, key=AUTO, **extra) -> R:
+    """items: (ecosystem, package, version); ecosystem None leaves the field out."""
+    pk = []
+    for eco, pkg, ver in items:
+        e = {"package": pkg, "version": ver}
+        if eco is not None:
+            e["ecosystem"] = eco
+        pk.append(e)
+    return self.call("POST", f"/deployments/{dep}/scans", token, {"day": day, "packages": pk, **extra}, key=key)
+
+
+def _pkg_list(self, dep, token=OPS) -> list:
+    d = self.deployment(dep, token).expect(200)["deployment"]
+    return [(p["ecosystem"], p["package"], p["version"]) for p in d["packages"]]
+
+
+def _rel(self, eco, package, version, day=0, **kw) -> R:
+    return self.release(package, version, day, ecosystem=eco, **kw)
+
+
+def _adv(self, advisory_id, eco, package, ranges, severity=50, likelihood=10, day=0, **kw) -> R:
+    return self.advisory(advisory_id, package, ranges, severity, likelihood, day, ecosystem=eco, **kw)
+
+
+Svc.yank = _yank
+Svc.freeze = _freeze
+Svc.scan_items = _scan_items
+Svc.pkg_list = _pkg_list
+Svc.rel = _rel
+Svc.adv = _adv
+
+
+def check_rules2(plan: dict, day: int, slots: int, windows: dict, running: dict, releases: dict,
+                 exposures: list, frozen: dict | None = None, yanked: set | None = None) -> int:
+    """Rules 3 and 4 of stage 2, from my own account of the world; returns the slots used.
+    windows: dep -> list; running: dep -> {(eco, pkg): ver}; releases: (eco, pkg) -> [versions];
+    exposures: [(dep, (eco, pkg), running_version, ranges)];
+    frozen: dep -> [(from, until)]; yanked: {(eco, pkg, key)}."""
+    import vers
+    frozen = frozen or {}
+    yanked = yanked or set()
+    ups = plan["upgrades"]
+    assert plan["day"] == day and plan["slots"] == slots
+    seen, groups, plain_slots = set(), set(), 0
+    for u in ups:
+        d, eco, p, v = u["deployment_id"], u["ecosystem"], u["package"], u["version"]
+        assert d in windows, f"unknown deployment {d}"
+        assert day % 7 in windows[d], f"{d} windows {windows[d]} exclude day {day}"
+        assert not any(a <= day <= b for a, b in frozen.get(d, ())), f"{d} is frozen on {day}"
+        assert (eco, p) in running[d], f"{d} does not run {eco} {p}"
+        rel = [r for r in releases.get((eco, p), ()) if vers.same(eco, r, v)]
+        assert rel, f"{eco} {p} {v} not released"
+        assert (eco, p, vers.key(eco, v)) not in yanked, f"{eco} {p} {v} is yanked"
+        assert vers.older(eco, running[d][(eco, p)], v), f"{eco} {p} {v} not newer than {running[d][(eco, p)]}"
+        assert (d, eco, p) not in seen, f"{d} {eco} {p} twice"
+        seen.add((d, eco, p))
+        if eco == "plain":
+            plain_slots += 1
+        else:
+            groups.add((eco, p, vers.key(eco, v)))
+    used = plain_slots + len(groups)
+    assert used <= slots, f"{used} slots used of {slots}"
+    if used < slots:
+        for d, (eco, p), ver, ranges in exposures:
+            if day % 7 in windows[d] and not any(a <= day <= b for a, b in frozen.get(d, ())) \
+                    and (d, eco, p) not in seen:
+                closers = [r for r in releases.get((eco, p), ())
+                           if vers.older(eco, ver, r) and not vers.inside(eco, r, ranges)
+                           and (eco, p, vers.key(eco, r)) not in yanked]
+                assert not closers, f"{used} < {slots} slots used yet {d} {eco} {p} {ver} could move to {closers}"
+    return used

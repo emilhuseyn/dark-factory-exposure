@@ -311,6 +311,6 @@ def test_L3_plan_uses_state_at_plan_time(fresh):
     assert fresh.plan(0, 5).expect(201)["plan"]["upgrades"] == []          # nothing newer yet
     fresh.release("tp", "1.1.0", 1).expect(201)
     p = fresh.plan(1, 5).expect(201)["plan"]
-    assert p["upgrades"] == [{"deployment_id": "d2", "package": "tp", "version": "1.1.0"}]
+    assert p["upgrades"] == [{"deployment_id": "d2", "ecosystem": "plain", "package": "tp", "version": "1.1.0"}]
     fresh.scan("d2", {"tp": "1.1.0"}, 1).expect(200)                       # the team carried it out
     assert fresh.plan(2, 5).expect(201)["plan"]["upgrades"] == []

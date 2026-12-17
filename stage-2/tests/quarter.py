@@ -1,4 +1,4 @@
-"""Quarter estimator: plays world_1 quarters against the default planner and against
+"""Quarter estimator: plays world_N quarters (N = --stage, default 2) against the default planner and against
 PLANNER=start (the spec's §14 starting policy), audits each, and prints
 start_loss, loss and held.quarter_score per seed plus the slowest response.
 
@@ -35,13 +35,14 @@ WORLD_DIRS = [os.environ.get("EXPOSURE_WORLD_DIR", ""),
               "C:/df-run/starfield-buildathon-2026/challenges/exposure/test"]
 
 
-def load_world():
+def load_world(stage=2):
+    import importlib
     for c in WORLD_DIRS:
         if c and (pathlib.Path(c) / "world_1.py").is_file():
             sys.path.insert(0, c)
             import held
             import world_1
-            return world_1, held
+            return importlib.import_module(f"world_{stage}"), held, world_1
     raise SystemExit("world_1.py not found: set EXPOSURE_WORLD_DIR")
 
 
@@ -74,11 +75,11 @@ class Container:
         sh("docker", "rm", "-f", self.name, check=False)
 
 
-def play(world_1, held, url, quarter):
+def play(world_1, held, url, quarter, stage=2):
     """Returns (loss, slowest, calls, error)."""
     http = world_1.Http(url)
     try:
-        world = world_1.World(quarter, http, 1)
+        world = world_1.World(quarter, http, stage)
         world.play()
         world_1.audit(world)
         return world.result.loss, http.slowest, http.calls, None
@@ -97,8 +98,9 @@ def main():
     ap.add_argument("--start-url")
     ap.add_argument("--image")
     ap.add_argument("--keep", action="store_true")
+    ap.add_argument("--stage", type=int, default=2)
     a = ap.parse_args()
-    world_1, held = load_world()
+    world_1, held, base_world = load_world(a.stage)
     boxes = []
     if a.no_docker:
         if not (a.url and a.start_url):
@@ -114,15 +116,15 @@ def main():
         boxes = [d, s]
         url, start_url = d.url, s.url
     jobs = [(seed, "default", {}) for seed in a.seeds] + \
-           [(seed, "largest", world_1.largest()) for seed in a.largest]
+           [(seed, "largest", base_world.largest()) for seed in a.largest]
     rows, worst = [], False
     print(f"{'seed':>6} {'size':>8} {'start_loss':>14} {'loss':>14} {'score':>6} {'slowest':>8} {'calls':>7}  note")
     try:
         for seed, size, kw in jobs:
             quarter = world_1.make_quarter(seed, **kw)
-            start_loss, s_slow, s_calls, s_err = play(world_1, held, start_url, quarter)
+            start_loss, s_slow, s_calls, s_err = play(world_1, held, start_url, quarter, a.stage)
             quarter = world_1.make_quarter(seed, **kw)
-            loss, slow, calls, err = play(world_1, held, url, quarter)
+            loss, slow, calls, err = play(world_1, held, url, quarter, a.stage)
             note = ""
             if s_err:
                 note += f"[start broke: {s_err}] "
