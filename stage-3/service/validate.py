@@ -111,17 +111,41 @@ def windows(value) -> list:
     return value
 
 
+def one_range(r, ecosystem_name: str, where: str) -> dict:
+    """A range (spec §3) with bounds in `ecosystem_name`'s order."""
+    obj(r, where, ("introduced", "fixed"))
+    bounds = {}
+    for name in ("introduced", "fixed"):
+        if r[name] is not None:
+            bounds[name] = version(ecosystem_name, r[name], name)
+    if len(bounds) == 2 and not bounds["introduced"] < bounds["fixed"]:
+        raise Invalid("introduced must be older than fixed")
+    return r
+
+
 def ranges(value, ecosystem_name: str) -> list:
     if not isinstance(value, list) or not 1 <= len(value) <= 10:
         raise Invalid("ranges must hold 1 to 10 ranges")
     for i, r in enumerate(value):
-        obj(r, f"ranges[{i}]", ("introduced", "fixed"))
-        bounds = {}
-        for name in ("introduced", "fixed"):
-            if r[name] is not None:
-                bounds[name] = version(ecosystem_name, r[name], name)
-        if len(bounds) == 2 and not bounds["introduced"] < bounds["fixed"]:
-            raise Invalid("introduced must be older than fixed")
+        one_range(r, ecosystem_name, f"ranges[{i}]")
+    return value
+
+
+def requires(value, ecosystem_name: str, own_package: str) -> list:
+    """A release's `requires` (stage 3): up to 10 {package, range}, each naming another package
+    of the release's ecosystem at most once."""
+    if not isinstance(value, list) or len(value) > 10:
+        raise Invalid("requires must be a list of at most 10 requirements")
+    named = set()
+    for i, entry in enumerate(value):
+        obj(entry, f"requires[{i}]", ("package", "range"))
+        package(entry["package"], f"requires[{i}].package")
+        if entry["package"] == own_package:
+            raise Invalid("a release cannot require its own package")
+        if entry["package"] in named:
+            raise Invalid(f"requires names {entry['package']} twice")
+        named.add(entry["package"])
+        one_range(entry["range"], ecosystem_name, f"requires[{i}].range")
     return value
 
 

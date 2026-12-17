@@ -9,7 +9,7 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .api import Html, RawJson, Service
+from .api import Html, RawJson, Service, settle_memory
 
 MAX_BODY = 512 * 1024 * 1024
 
@@ -59,6 +59,7 @@ class Handler(BaseHTTPRequestHandler):
             logging.exception("request failed")
             status, body = 500, {"error": {"code": "internal", "message": "internal error"}}
         self._send(status, body)
+        settle_memory()
 
     def _send(self, status, body):
         kind = "application/json"
@@ -111,6 +112,7 @@ def main() -> None:
         sys.exit(f"PLANNER must be 'best' or 'start', not {mode!r}")
     watch_collections()
     Handler.service = Service(data_dir, mode)
+    settle_memory()                     # the replayed journal is long-lived
     logging.info("exposure service on port %d, data in %s, planner %s", port, data_dir, mode)
     Server(("0.0.0.0", port), Handler).serve_forever()
 

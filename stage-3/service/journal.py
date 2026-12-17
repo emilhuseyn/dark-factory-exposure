@@ -37,8 +37,12 @@ def _encode(text: str) -> bytes:
 
 
 class Journal:
-    def __init__(self, folder: str):
+    def __init__(self, folder: str, new_digest=None):
+        """`new_digest()` starts a hash the records are fed into as they are written, so an
+        export does not have to hash the whole journal again."""
         self.folder = folder
+        self.new_digest = new_digest
+        self.digest = new_digest() if new_digest else None
         self.path = os.path.join(folder, "journal.log")
         os.makedirs(folder, exist_ok=True)
         self.lines: list[str] = []          # canonical records of the current journal
@@ -50,7 +54,7 @@ class Journal:
 
     def load(self) -> list[str]:
         """Read the journal; returns its canonical records and drops a torn tail."""
-        self.lines = []
+        self._restart([])
         good = 0
         if os.path.exists(self.path):
             with open(self.path, "rb") as f:
@@ -70,7 +74,7 @@ class Journal:
                     text = body.decode("ascii")
                 except ValueError:
                     break
-                self.lines.append(text)
+                self._remember(text)
                 pos = end + 1
                 good = pos
             if good < len(data):
@@ -93,7 +97,7 @@ class Journal:
         while written < len(data):
             written += os.write(self.fd, data[written:])
         self.last_write = time.monotonic() - started
-        self.lines.append(text)
+        self._remember(text)
         self._dirty.set()
 
     def replace(self, texts: list[str]) -> None:
@@ -116,7 +120,18 @@ class Journal:
             except OSError:
                 pass
             self._open()
-        self.lines = list(texts)
+        self._restart(texts)
+
+    def _restart(self, texts: list[str]) -> None:
+        self.lines = []
+        self.digest = self.new_digest() if self.new_digest else None
+        for text in texts:
+            self._remember(text)
+
+    def _remember(self, text: str) -> None:
+        self.lines.append(text)
+        if self.digest is not None:
+            self.digest.update(text.encode("ascii") + b"\n")
 
     def _sync_forever(self) -> None:
         while True:

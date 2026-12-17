@@ -1,4 +1,4 @@
-"""Measure the planner without Docker or HTTP: play world_2 quarters against the service
+"""Measure the planner without Docker or HTTP: play world_3 quarters against the service
 in-process, once with the §14 starting policy and once with the default planner.
 
     python devtools/inproc_quarter.py --sim <kickoff>/challenges/exposure/test --seeds 1 2 3
@@ -17,11 +17,11 @@ import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from service.api import RawJson, Service  # noqa: E402
+from service.api import RawJson, Service, settle_memory  # noqa: E402
 
 
 class Local:
-    """world_2.Http's interface over an in-process Service."""
+    """world_3.Http's interface over an in-process Service."""
 
     def __init__(self, mode: str, folder: str, error):
         self.service = Service(folder, mode)
@@ -43,6 +43,7 @@ class Local:
         took = time.monotonic() - started
         if took > self.slowest:
             self.slowest, self.slowest_call = took, f"{method} {path.split('?')[0]}"
+        settle_memory()                 # as the server does after sending a response
         if isinstance(answer, RawJson):
             answer = json.loads(answer)
         return status, json.loads(json.dumps(answer))
@@ -68,7 +69,7 @@ class Local:
 def play(sim, quarter, mode):
     with tempfile.TemporaryDirectory() as folder:
         service = Local(mode, folder, sim.WorldError)
-        world = sim.World(quarter, service, 2)
+        world = sim.World(quarter, service, 3)
         world.play()
         sim.audit(world)
         print(mode, "slowest", round(service.slowest * 1000), "ms", service.slowest_call, flush=True)
@@ -77,19 +78,20 @@ def play(sim, quarter, mode):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--sim", required=True, help="folder holding world_2.py and held.py")
+    parser.add_argument("--sim", required=True, help="folder holding world_3.py and held.py")
     parser.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
     parser.add_argument("--largest", action="store_true")
     parser.add_argument("--start-cache", help="JSON file remembering start_loss per quarter")
+    parser.add_argument("--profile", default="standard", help="world_3 profile")
     args = parser.parse_args()
     sys.path.insert(0, args.sim)
     import held  # pylint: disable=import-outside-toplevel
-    import world_2 as sim  # pylint: disable=import-outside-toplevel
-    sizes = sim.largest() if args.largest else {}
+    import world_3 as sim  # pylint: disable=import-outside-toplevel
+    sizes = sim.largest(args.profile) if args.largest else {}
     scores = []
     for seed in args.seeds:
-        quarter = sim.make_quarter(seed, **sizes)
-        name = f"{seed}{'L' if args.largest else ''}"
+        quarter = sim.make_quarter(seed, profile=args.profile, **sizes)
+        name = f"{args.profile}-{seed}{'L' if args.largest else ''}"
         cache = {}
         if args.start_cache and pathlib.Path(args.start_cache).exists():
             cache = json.loads(pathlib.Path(args.start_cache).read_text())

@@ -1,9 +1,11 @@
 """State transfer (spec §13 and stage 2, "Upgrades"): the export document and its import.
 
 An export is the journal: `{"format", "version", "records", "digest"}`, where `digest` is a
-salted sha256 over the canonical records. This service writes version 2. It also imports
-version 1, the document of the stage-1 service: its packages are all `plain`, and the
-responses it completed are kept byte for byte as the stage-1 service sent them.
+salted sha256 over the canonical records. This service writes version 3. It also imports
+version 2 (the stage-2 service: releases require nothing) and version 1 (the stage-1 service:
+every package is `plain`, and the responses it completed are kept byte for byte as the
+stage-1 service sent them). After importing an older version, reads of the past start at the
+highest day the document records.
 """
 from __future__ import annotations
 
@@ -13,8 +15,8 @@ import json
 from .journal import canonical
 
 FORMAT = "exposure-journal"
-VERSION = 2
-SALTS = {1: b"exposure-export-v1\n", 2: b"exposure-export-v2\n"}
+VERSION = 3
+SALTS = {1: b"exposure-export-v1\n", 2: b"exposure-export-v2\n", 3: b"exposure-export-v3\n"}
 
 # Stage-1 responses were sent with keys in the order its code built them. A stage-1 export
 # stores them with sorted keys; this order restores the bytes it sent. It mirrors the response
@@ -41,10 +43,16 @@ def digest(version: int, texts: list[str]) -> str:
     return h.hexdigest()
 
 
-def export_text(texts: list[str]) -> str:
-    """The export document of a journal whose canonical records are `texts`."""
+def new_digest():
+    """The digest of this service's export, fed one canonical record at a time."""
+    return hashlib.sha256(SALTS[VERSION])
+
+
+def export_text(texts: list[str], digest_hex: str) -> str:
+    """The export document of a journal whose canonical records are `texts` and whose
+    `new_digest` hash is `digest_hex`."""
     return '{"format":"%s","version":%d,"records":[%s],"digest":"%s"}' % (
-        FORMAT, VERSION, ",".join(texts), digest(VERSION, texts))
+        FORMAT, VERSION, ",".join(texts), digest_hex)
 
 
 def response_text(response) -> str | None:
@@ -55,7 +63,8 @@ def response_text(response) -> str | None:
 def _stage1_order(value):
     if isinstance(value, dict):
         return {k: _stage1_order(value[k])
-                for k in sorted(value, key=lambda k: (STAGE1_KEY_ORDER.get(k, len(STAGE1_KEY_ORDER)), k))}
+                for k in sorted(value, key=lambda k: (
+                    STAGE1_KEY_ORDER.get(k, len(STAGE1_KEY_ORDER)), k))}
     if isinstance(value, list):
         return [_stage1_order(v) for v in value]
     return value
@@ -70,8 +79,9 @@ def _from_stage1(record: dict) -> dict:
             "k": [caller, key, path, body, status, response_text(_stage1_order(response))]}
 
 
-def read(doc) -> list[dict]:
-    """The records of an export document, checked; raises NotAnExport."""
+def read(doc) -> tuple[list[dict], bool]:
+    """The records of an export document, checked, and whether it comes from an older stage's
+    service; raises NotAnExport."""
     if not isinstance(doc, dict) or set(doc) != {"format", "version", "records", "digest"} \
             or doc["format"] != FORMAT or type(doc["version"]) is not int \
             or doc["version"] not in SALTS or not isinstance(doc["records"], list) \
@@ -89,4 +99,4 @@ def read(doc) -> list[dict]:
         raise NotAnExport("the records do not start with a reset")
     if doc["version"] == 1:
         records = [_from_stage1(r) for r in records]
-    return records
+    return records, doc["version"] < VERSION

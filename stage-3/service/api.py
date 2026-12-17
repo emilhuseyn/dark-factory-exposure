@@ -2,11 +2,12 @@
 
 `Service.handle` serves one request under one lock, so concurrent requests act in some serial
 order. A request that changes state is applied and written to the journal before its response
-leaves (spec §2: every response sent stays true after a restart; see journal.py). A recorded response
-is kept as the exact text that was sent, so a retry gets the same bytes.
+leaves (spec §2: every response sent stays true after a restart; see journal.py). A recorded
+response is kept as the exact text that was sent, so a retry gets the same bytes.
 """
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
@@ -17,13 +18,23 @@ from urllib.parse import parse_qs, unquote
 from . import dashboard, planner, rules, transfer
 from . import validate as v
 from .journal import Journal, canonical
-from .state import State, exposure_record
+from .state import State
 from .versions import ECOSYSTEMS
 
 log = logging.getLogger("exposure")
 
 KEY_LIMIT = 200
 SLOW = 0.25          # seconds: a request slower than this is logged
+
+
+def settle_memory() -> None:
+    """Run after a response has been sent. The state lives long and keeps growing (the past is
+    kept), and a full garbage collection over it took 0.2-0.3 s at full volume, landing inside
+    some request. So the young objects a request left behind are collected now, and what
+    survives is frozen: later collections never walk the long-lived state again. Objects that
+    are freed by reference counting (nearly all) are freed as usual."""
+    gc.collect(1)
+    gc.freeze()
 
 
 class RawJson(str):
@@ -86,7 +97,7 @@ class Service:
     def __init__(self, data_dir: str, planner_mode: str = "best"):
         self.lock = threading.Lock()
         self.planner_mode = planner_mode
-        self.journal = Journal(data_dir)
+        self.journal = Journal(data_dir, transfer.new_digest)
         self.state = self.replay(json.loads(t) for t in self.journal.load())
 
     # ---- state from records ------------------------------------------------------------
@@ -221,11 +232,15 @@ class Service:
             self.state = state
             return 204, None
         if path == "/_test/export" and method == "GET":
-            return 200, RawJson(transfer.export_text(self.journal.lines))
+            return 200, RawJson(transfer.export_text(self.journal.lines,
+                                                    self.journal.digest.hexdigest()))
         if path == "/_test/import" and method == "POST":
             try:
-                records = transfer.read(v.parse_json(raw))
+                records, older = transfer.read(v.parse_json(raw))
                 state = self.replay(records)
+                if older:      # the past before the import cannot be read (stage 3, Upgrades)
+                    records.append({"e": {"t": "floor", "day": state.day}, "k": None})
+                    state.apply(records[-1]["e"])
             except (v.Invalid, transfer.NotAnExport) as e:
                 raise invalid(f"not an export of this service: {e}") from None
             except Exception:  # pylint: disable=broad-exception-caught
@@ -268,22 +283,35 @@ class Service:
         return self.change(caller, path, raw, headers, check, decide)
 
     @staticmethod
-    def check_release(body):
-        """A release or a yank: {ecosystem?, package, version, day}."""
+    def check_yank(body):
+        """A yank: {ecosystem?, package, version, day}."""
         v.obj(body, "the body", ("package", "version", "day"), ("ecosystem",))
         v.version(v.ecosystem(body), body["version"])
         v.package(body["package"])
         v.day(body)
 
     def post_release(self, caller, path, raw, headers, **_):
+        def check(body):
+            v.obj(body, "the body", ("package", "version", "day"), ("ecosystem", "requires"))
+            ecosystem = v.ecosystem(body)
+            v.version(ecosystem, body["version"])
+            v.package(body["package"])
+            v.day(body)
+            if "requires" in body:
+                v.requires(body["requires"], ecosystem, body["package"])
+
         def decide(body):
             ecosystem = v.ecosystem(body)
             package = (ecosystem, body["package"])
             if self.state.released(package, v.version(ecosystem, body["version"])) is not None:
                 raise Refusal(409, "already_released", "this version is already released")
+            requires = [{"package": r["package"], "range": {"introduced": r["range"]["introduced"],
+                                                            "fixed": r["range"]["fixed"]}}
+                        for r in body.get("requires", [])]
             return {"t": "release", "ecosystem": ecosystem, "package": body["package"],
-                    "version": body["version"], "day": body["day"], "_status": 201}
-        return self.change(caller, path, raw, headers, self.check_release, decide)
+                    "version": body["version"], "day": body["day"], "requires": requires,
+                    "_status": 201}
+        return self.change(caller, path, raw, headers, check, decide)
 
     def post_yank(self, caller, path, raw, headers, **_):
         def decide(body):
@@ -297,7 +325,7 @@ class Service:
                 raise Refusal(409, "already_yanked", "this release is already yanked")
             return {"t": "yank", "ecosystem": ecosystem, "package": body["package"],
                     "version": text, "day": body["day"]}
-        return self.change(caller, path, raw, headers, self.check_release, decide)
+        return self.change(caller, path, raw, headers, self.check_yank, decide)
 
     def post_advisory(self, caller, path, raw, headers, **_):
         fields = ("advisory_id", "package", "ranges", "severity", "likelihood", "day")
@@ -373,8 +401,10 @@ class Service:
                     "packages": rows}
         return self.change(caller, path, raw, headers, check, decide)
 
-    def get_deployment(self, caller, ids, **_):
-        return 200, {"deployment": self.deployment(caller, ids[0]).record()}
+    def get_deployment(self, caller, ids, query, **_):
+        dep = self.deployment(caller, ids[0])
+        day = self.as_of(parse_qs(query, keep_blank_values=True))
+        return 200, {"deployment": dep.record() if day is None else dep.record_at(day)}
 
     def post_change(self, caller, ids, path, raw, headers, **_):
         deployment_id = ids[0]
@@ -409,6 +439,21 @@ class Service:
                     "until": body["until"], "day": body["day"], "_status": 201}
         return self.change(caller, path, raw, headers, check, decide)
 
+    def as_of(self, params: dict) -> int | None:
+        """The `as_of` query parameter (stage 3): a day from the oldest the service can read
+        to the highest accepted day, or None when absent or the highest day itself."""
+        values = params.get("as_of")
+        if not values:
+            return None
+        text = values[0]
+        if not (text.isascii() and text.isdigit()):
+            raise invalid("as_of must be a day")
+        day = int(text)
+        if not self.state.as_of_floor <= day <= self.state.day:
+            raise invalid(f"as_of must be a day from {self.state.as_of_floor} "
+                          f"to {self.state.day}")
+        return None if day == self.state.day else day
+
     def get_exposures(self, caller, query, **_):
         params = parse_qs(query, keep_blank_values=True)
 
@@ -425,11 +470,13 @@ class Service:
                           if d.team_id == caller[5:])
         else:
             deps = sorted(state.deployments)
-        limit_text, after_text, ecosystem = one("limit"), one("after"), one("ecosystem")
+        ecosystem, limit_text, after_text = one("ecosystem"), one("limit"), one("after")
+        if ecosystem is not None and ecosystem not in ECOSYSTEMS:
+            raise invalid("ecosystem must be one of " + ", ".join(ECOSYSTEMS))
         limit = 100
         if limit_text is not None:
-            if not (limit_text.isascii() and limit_text.isdigit()) or \
-                    not 1 <= int(limit_text) <= 500:
+            if not (limit_text.isascii() and limit_text.isdigit()) or not (
+                    1 <= int(limit_text) <= 500):
                 raise invalid("limit must be 1 to 500")
             limit = int(limit_text)
         after = None
@@ -438,24 +485,28 @@ class Service:
             if len(parts) != 2 or not all(rules.is_id(p) for p in parts):
                 raise invalid("after must be <deployment_id>/<advisory_id>")
             after = tuple(parts)
-        if ecosystem is not None and ecosystem not in ECOSYSTEMS:
-            raise invalid("ecosystem must be one of " + ", ".join(ECOSYSTEMS))
+        day = self.as_of(params)
         rows, more = [], False
         for deployment_id in deps:
             if after is not None and deployment_id < after[0]:
                 continue
             dep = state.deployments[deployment_id]
-            if ecosystem is not None and not dep.open_ecosystems.get(ecosystem):
-                continue
-            for advisory_id in sorted(dep.open):
-                e = dep.open[advisory_id]
-                if (after is not None and (deployment_id, advisory_id) <= after) or \
-                        (ecosystem is not None and e.package[0] != ecosystem):
+            if day is None:
+                if ecosystem is not None and not dep.open_ecosystems.get(ecosystem):
+                    continue
+                exposures = dep.open
+            else:
+                exposures = state.open_then(dep, day)
+            for advisory_id in sorted(exposures):
+                e = exposures[advisory_id]
+                if (after is not None and (deployment_id, advisory_id) <= after) or (
+                        ecosystem is not None and e.package[0] != ecosystem):
                     continue
                 if len(rows) == limit:
                     more = True
                     break
-                rows.append(exposure_record(dep, e, state.advisories[advisory_id], state.day))
+                rows.append(state.exposure_now(dep, e) if day is None
+                            else state.exposure_then(dep, e, day))
             if more:
                 break
         return 200, {"exposures": rows, "has_more": more}
@@ -474,5 +525,5 @@ class Service:
                     "upgrades": upgrades, "_status": 201}
         return self.change(caller, path, raw, headers, check, decide)
 
-    def get_summary(self, **_):
-        return 200, self.state.summary()
+    def get_summary(self, query, **_):
+        return 200, self.state.summary(self.as_of(parse_qs(query, keep_blank_values=True)))
