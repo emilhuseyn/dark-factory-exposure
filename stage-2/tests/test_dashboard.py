@@ -378,3 +378,70 @@ def test_D10_slow_api_shows_a_loading_state_or_at_least_no_fleet_yet(browser, fl
     settle(page, 15000)
     assert visible(page, "summary-day")
     ctx.close()
+
+
+# ---- R11-R13 sharpenings --------------------------------------------------------------------------
+
+def test_R12_select_and_refresh_are_visible_and_enabled_from_the_start(page):
+    page.goto(BASE + "/dashboard")
+    for name in ("exposures-ecosystem", "dashboard-refresh", "dashboard-token", "dashboard-open"):
+        assert visible(page, name), name
+        assert page.locator(tid(name)).first.is_enabled(), name
+    values = page.locator(tid("exposures-ecosystem") + " option").evaluate_all("els => els.map(e => e.value)")
+    assert values == ["", "plain", "wren", "heron", "crane"] or sorted(values) == sorted(["", *ECOS]), values
+
+
+def test_R12_empty_choice_sends_no_ecosystem_parameter(page):
+    open_dashboard(page, OPS)
+    choose(page, "heron")
+    page.requests.clear()
+    choose(page, "")
+    urls = [u for u in page.requests if "/exposures" in u]
+    assert urls, "choosing an ecosystem reads the exposures again"
+    assert all("ecosystem=" not in u for u in urls), urls
+
+
+def test_R12_a_slow_earlier_response_never_overwrites_a_later_one(browser, fleet_state):
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    page = ctx.new_page()
+    page.add_init_script("""
+        const realFetch = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          const url = typeof input === 'string' ? input : input.url;
+          const p = realFetch(input, init);
+          if (url.includes('ecosystem=heron')) return p.then(r => new Promise(res => setTimeout(() => res(r), 1500)));
+          return p;
+        };""")
+    open_dashboard(page, OPS)
+    page.select_option(tid("exposures-ecosystem"), value="heron")
+    page.select_option(tid("exposures-ecosystem"), value="wren")
+    want = [f"exposure-{e['deployment_id']}/{e['advisory_id']}" for e in api_rows("wren")]
+    page.wait_for_timeout(2600)
+    assert page.locator(tid("exposures-ecosystem")).input_value() == "wren"
+    assert row_ids(page) == want, "a stale response replaced the chosen ecosystem's rows"
+    ctx.close()
+
+
+def test_R13_token_is_a_text_like_field_and_is_never_stored(page):
+    open_dashboard(page, OPS)
+    kind = page.locator(tid("dashboard-token")).evaluate("e => e.tagName + ':' + (e.type || '')")
+    assert kind.lower() in ("input:text", "input:password", "input:search", "input:"), kind
+    stores = page.evaluate("""() => JSON.stringify([
+        Object.entries(localStorage), Object.entries(sessionStorage), document.cookie])""")
+    assert OPS not in stores
+    assert OPS not in page.url
+
+
+def test_R13_numbers_have_no_locale_formatting(page):
+    open_dashboard(page, OPS)
+    for name in ("summary-day", "summary-open-exposures", "summary-overdue", "summary-exploited-open",
+                 "summary-risk"):
+        assert re.fullmatch(r"[0-9]+", page.inner_text(tid(name)).strip()), name
+
+
+def test_R11_exposures_container_holds_only_rows(page):
+    open_dashboard(page, OPS)
+    for eco in ("", "plain", "crane"):
+        want = choose(page, eco)
+        assert row_ids(page) == want
+        assert all(i and i.startswith("exposure-") for i in row_ids(page))

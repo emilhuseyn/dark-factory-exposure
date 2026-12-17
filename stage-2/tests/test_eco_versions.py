@@ -383,3 +383,16 @@ def test_V8_crane_tilde_letter_dot_plus_order(fresh):
     for n, (lo, hi) in enumerate(cases):
         fresh.adv(f"G{n}", "crane", "c", [rng(lo, hi)]).expect(201)
         fresh.adv("BAD", "crane", "c", [rng(hi, lo)]).expect(422)
+
+
+def test_R7_filter_applies_before_paging_and_unknown_parameters_are_ignored(fresh):
+    _eco_world(fresh)
+    j = fresh.exposures(ecosystem="plain", limit=1).expect(200)
+    assert len(j["exposures"]) == 1 and j["has_more"] is True
+    j = fresh.exposures(ecosystem="plain", limit=3).expect(200)
+    assert len(j["exposures"]) == 3 and j["has_more"] is False
+    j = fresh.exposures(ecosystem="plain", limit=3, foo="bar").expect(200)
+    assert len(j["exposures"]) == 3
+    j = fresh.exposures(ecosystem="plain", after="d1/zzz").expect(200)
+    assert [e["deployment_id"] for e in j["exposures"]] == ["d10", "d2", "d3"][:0] or \
+        [e["deployment_id"] for e in j["exposures"]] == ["d2", "d3"]
