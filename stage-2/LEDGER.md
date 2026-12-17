@@ -66,6 +66,7 @@ Seats: B builder, T tester, R reviewer. Evidence: `T:` tester check in `stage-2/
 - E-D5 Responses replayed for requests completed before a stage-1 export keep their stage-1 bytes (no `ecosystem`); new reads show `ecosystem: "plain"`.
 - E-D6 The dashboard error shows for any token that is not the current ops token, including 401 and 403 answers and an empty token. A network failure also shows an error state.
 - E-D7 Releasing a version that is the same as an already released one (any spelling) → `409 already_released`; a release of a yanked version is still `already_released`.
+- E-D8 Durability: each journal record is written to the kernel (one write) before the reply, and fsynced by a background thread within about 20 ms; reset and import fsync before answering. Reason: §2 names a container restart that gives the process no chance to shut down. The kernel page cache survives a process kill and a container restart, while an fsync per reply measured 0.3–1.0 s stalls under Docker on this machine, which risks the 1 s limit that zeroes a quarter. Accepted risk: a host crash may lose the last ~20 ms (outside the spec's failure model).
 
 ## Bad results caught
 
