@@ -80,6 +80,8 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         self.deps = list(eligible(state, day))
         self.running = {dep.deployment_id: Running(state, dep) for dep in self.deps}
         self.moved: dict[str, dict] = {dep.deployment_id: {} for dep in self.deps}
+        # deployment -> package -> [(moved package, range)]: what the plan's new releases require
+        self.moved_needs: dict[str, dict] = {dep.deployment_id: {} for dep in self.deps}
         self.groups: dict[tuple, int] = {}      # (package, version) of shared upgrades -> count
         self.plain = 0
         self.grouped: dict[tuple, set] = {}     # package -> versions the plan's groups move to
@@ -129,10 +131,9 @@ class Plan:  # pylint: disable=too-many-instance-attributes
                 for d, wanted in needs(holder, versions[holder]):
                     if d == c and not rules.inside(cv, [wanted]):
                         return holder, d, wanted
-            for m, mv in moved.items():
-                for d, wanted in needs(m, mv):
-                    if d == c and not rules.inside(cv, [wanted]):
-                        return m, d, wanted
+            for m, wanted in self.moved_needs[deployment_id].get(c, ()):
+                if not rules.inside(cv, [wanted]):
+                    return m, c, wanted
         return None
 
     def allows(self, deployment_id: str, extra: dict) -> bool:
@@ -142,6 +143,8 @@ class Plan:  # pylint: disable=too-many-instance-attributes
     def add(self, deployment_id: str, extra: dict) -> None:
         for p, v in extra.items():
             self.moved[deployment_id][p] = v
+            for d, wanted in self.state.needs(p, v):
+                self.moved_needs[deployment_id].setdefault(d, []).append((p, wanted))
             if shares(p):
                 self.groups[(p, v)] = self.groups.get((p, v), 0) + 1
                 self.grouped.setdefault(p, set()).add(v)
@@ -165,7 +168,27 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         options = [(required, v) for v in self.newer(deployment_id, required)
                    if required not in chosen and rules.inside(v, [wanted])]
         options += [(holder, v) for v in self.newer(deployment_id, holder) if holder not in chosen]
-        return options
+        return [(p, v) for p, v in options if self.viable(deployment_id, chosen, p, v)]
+
+    def viable(self, deployment_id: str, chosen: dict, package: tuple, v) -> bool:
+        """Whether moving `package` to `v` could still be part of a set that keeps rule 3:
+        not when it breaks a requirement that no later move can mend, between it and a package
+        already fixed (moved by the plan or in `chosen`), or on a package the deployment does
+        not run. Leaving such moves out finds exactly the same sets."""
+        run, moved, needs = self.running[deployment_id], self.moved[deployment_id], self.state.needs
+        for d, wanted in needs(package, v):            # what the new release requires
+            if d in chosen or d in moved or d not in run.versions:
+                there = chosen.get(d) or moved.get(d) or run.versions.get(d)
+                if there is None or not rules.inside(there, [wanted]):
+                    return False
+        for _, wanted in self.moved_needs[deployment_id].get(package, ()):
+            if not rules.inside(v, [wanted]):          # what the plan's moves require of it
+                return False
+        for q, qv in chosen.items():                   # what the set's moves require of it
+            for d, wanted in needs(q, qv):
+                if d == package and not rules.inside(v, [wanted]):
+                    return False
+        return True
 
     def closing_set(self, deployment_id: str, package: tuple, targets, most: int | None = None):
         """A set of upgrades of the deployment that moves `package` to one of `targets` and
@@ -349,6 +372,7 @@ class Best:  # pylint: disable=too-many-instance-attributes
         self._effects: dict = {}
         self._new_cost: dict = {}
         self._fit: dict = {}
+        self.info: dict[tuple, tuple] = {}   # signature -> (number, set, plain upgrades, groups)
         for dep in p.deps:
             self._consider(dep)
 
@@ -381,7 +405,10 @@ class Best:  # pylint: disable=too-many-instance-attributes
     def _sets(self, deployment_id: str, package, target) -> list:
         """Sets of upgrades that move `package` to `target` and keep rule 3 on their own,
         found by mending broken requirements (newest choices first), a bounded number."""
-        found, _ = self.p.mend_search(deployment_id, [{package: target}], nodes=SET_SEARCH_NODES,
+        start = {package: target}
+        if self.p.slots and self.p.broken(deployment_id, start) is None:
+            return [start]                 # nothing to mend: the search would find only this
+        found, _ = self.p.mend_search(deployment_id, [start], nodes=SET_SEARCH_NODES,
                                       newest_first=True, enough=4)
         return found
 
@@ -399,6 +426,10 @@ class Best:  # pylint: disable=too-many-instance-attributes
                     if value <= 0:
                         continue
                     sig = tuple(sorted(chosen.items()))
+                    if sig not in self.info:
+                        self.info[sig] = (len(self.info), dict(sig),
+                                          sum(1 for q in sig if not shares(q[0])),
+                                          [(q, v) for q, v in sig if shares(q)])
                     self.candidates.setdefault(sig, []).append((deployment_id, value))
                     for q, v in chosen.items():
                         if shares(q):
@@ -410,9 +441,12 @@ class Best:  # pylint: disable=too-many-instance-attributes
         """The versions worth valuing for an exposed package: the oldest and the newest that
         close one of its exposures, and the newest that closes them all."""
         p = self.p
-        each = [p.closers(deployment_id, e) for e in dep.open.values() if e.package == package]
-        every = set.intersection(*(set(c) for c in each)) if each else set()
-        found = {v for c in each for v in (c[:1] + c[-1:])}
+        each = [c for c in (p.closers(deployment_id, e) for e in dep.open.values()
+                            if e.package == package) if c]
+        if not each:
+            return []
+        every = set.intersection(*(set(c) for c in each))
+        found = {min(c[0] for c in each), max(c[-1] for c in each)}
         if every:
             found.add(max(every))
         return sorted(found)
@@ -421,7 +455,7 @@ class Best:  # pylint: disable=too-many-instance-attributes
         """Whether the set can join the deployment's upgrades: no package moved twice, and
         rule 3 holds for all of them together (remembered while its upgrades stay the same)."""
         moved = self.p.moved[deployment_id]
-        memo = (deployment_id, sig, len(moved))
+        memo = (deployment_id, self.info[sig][0], len(moved))
         found = self._fit.get(memo)
         if found is None:
             found = not any(q in moved for q in chosen) and \
@@ -431,12 +465,12 @@ class Best:  # pylint: disable=too-many-instance-attributes
 
     def _gain(self, sig) -> tuple[int, int, list]:
         """(value, slots, deployments) of applying `sig` wherever it fits now."""
-        chosen = dict(sig)
-        plain = sum(1 for q in chosen if not shares(q))
+        _, chosen, plain, groups = self.info[sig]
         members = [(d, value) for d, value in self.candidates[sig] if self._fits(d, chosen, sig)]
+        self.candidates[sig] = members      # a deployment the set no longer fits is dropped
         if not members:
             return 0, 0, []
-        shared = sum(1 for q, v in chosen.items() if shares(q) and (q, v) not in self.p.groups)
+        shared = sum(1 for g in groups if g not in self.p.groups)
         if plain:                       # plain upgrades cost a slot on every deployment: one
             d, value = max(members, key=lambda m: (m[1], m[0]))
             return value, shared + plain, [d]
@@ -468,14 +502,15 @@ class Best:  # pylint: disable=too-many-instance-attributes
             if p.used + slots > p.slots:
                 continue
             chosen = dict(sig)
+            opened = [(q, v) for q, v in chosen.items() if shares(q) and (q, v) not in p.groups]
             for deployment_id in members:
                 if self._fits(deployment_id, chosen, sig):
                     p.add(deployment_id, chosen)
             again = self._entry(sig)              # deployments still left for this set
             if again:
                 heapq.heappush(heap, again[0])
-            for q, v in chosen.items():          # sets sharing these groups now cost less
-                for other in self.by_group.get((q, v), ()):
+            for group in opened:                 # sets sharing a new group now cost less
+                for other in self.by_group.get(group, ()):
                     if other != sig:
                         again = self._entry(other)
                         if again:
