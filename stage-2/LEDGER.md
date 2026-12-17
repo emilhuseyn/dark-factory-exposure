@@ -21,7 +21,7 @@ Seats: B builder, T tester, R reviewer. Evidence: `T:` tester check in `stage-2/
 | V1 | Version text is validated in the package's ecosystem (release, range bounds in the advisory's ecosystem, scan entry); invalid or longer than 64 characters → 422 | Versions | B | T:version-grammar-per-ecosystem | open |
 | V2 | "Number": decimal, ≤ 9 digits, no leading zero (except crane digit runs, which may have leading zeros, ≤ 9 digits) | Versions | B | T:numbers | open |
 | V3 | wren grammar: `N.N.N[-pre][+build]`; identifiers `[0-9A-Za-z-]+` separated by dots; an all-digit pre-release identifier must be a number (no leading zero); build identifiers may have leading zeros; empty identifiers → 422 | wren | B | T:wren-grammar | open |
-| V4 | wren order: core numerically; release > pre-release; pre-release identifiers left to right (numeric vs numeric as numbers, alnum vs alnum as strings, numeric < alnum); shorter prefix is older; build ignored | wren | B | T:wren-order | open |
+| V4 | wren order: core numerically; release > pre-release; pre-release identifiers left to right (numeric vs numeric as numbers, alnum vs alnum as strings, numeric NEWER than alnum: `1.0.0-alpha` < `1.0.0-1`); shorter prefix is older; build ignored | wren | B | T:wren-order | open |
 | V5 | heron grammar: `[N!]N(.N){0,4}` then at most one of `aN`, `bN`, `rcN`, `.postN`, `.devN` | heron | B | T:heron-grammar | open |
 | V6 | heron order: epoch; release padded with zeros (`2.0` = `2.0.0`); suffix `.dev` < `a` < `b` < `rc` < none < `.post`; same kind by number | heron | B | T:heron-order | open |
 | V7 | crane grammar: `[N:]upstream[-revision]`; upstream starts with a digit; upstream and revision from `[0-9A-Za-z.+~]`; digit runs ≤ 9 digits, leading zeros allowed; no revision ⇒ revision `0` | crane | B | T:crane-grammar | open |
@@ -66,3 +66,7 @@ Seats: B builder, T tester, R reviewer. Evidence: `T:` tester check in `stage-2/
 - E-D5 Responses replayed for requests completed before a stage-1 export keep their stage-1 bytes (no `ecosystem`); new reads show `ecosystem: "plain"`.
 - E-D6 The dashboard error shows for any token that is not the current ops token, including 401 and 403 answers and an empty token. A network failure also shows an error state.
 - E-D7 Releasing a version that is the same as an already released one (any spelling) → `409 already_released`; a release of a yanked version is still `already_released`.
+
+## Bad results caught
+
+- Lead error in ledger V4 (said numeric < alnum, the spec says a numeric identifier is newer than an alphanumeric one): caught by the tester before any code was written, fixed in the ledger.
