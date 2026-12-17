@@ -4,12 +4,20 @@ Every accepted change is an event (a plain JSON object). `State.apply` is the on
 mutates state; it is used both live and when the journal is replayed after a restart or an
 import, so the two cannot drift apart. Events are applied without validation: the API
 validates a request fully before it becomes an event.
+
+A package is `(ecosystem, name)`. Events from a stage-1 journal carry no `ecosystem`; their
+packages are `plain`.
 """
 from __future__ import annotations
 
 import bisect
 
 from . import rules
+from .versions import key
+
+
+def package_of(row: dict) -> tuple[str, str]:
+    return row.get("ecosystem", "plain"), row["package"]
 
 
 class Exposure:
@@ -25,79 +33,89 @@ class Advisory:
                  "published_day", "exploited_day")
 
     def __init__(self, event):
-        self.advisory_id, self.package = event["advisory_id"], event["package"]
+        self.advisory_id, self.package = event["advisory_id"], package_of(event)
+        ecosystem = self.package[0]
         self.ranges_json = [{"introduced": r["introduced"], "fixed": r["fixed"]}
                             for r in event["ranges"]]
-        self.ranges = [(None if r["introduced"] is None else rules.parse_version(r["introduced"]),
-                        None if r["fixed"] is None else rules.parse_version(r["fixed"]))
+        self.ranges = [(None if r["introduced"] is None else key(ecosystem, r["introduced"]),
+                        None if r["fixed"] is None else key(ecosystem, r["fixed"]))
                        for r in event["ranges"]]
         self.severity, self.likelihood = event["severity"], event["likelihood"]
         self.published_day, self.exploited_day = event["day"], None
 
     def record(self) -> dict:
-        return {"advisory_id": self.advisory_id, "package": self.package,
-                "ranges": [dict(r) for r in self.ranges_json], "severity": self.severity,
-                "likelihood": self.likelihood, "published_day": self.published_day,
-                "exploited_day": self.exploited_day}
+        return {"advisory_id": self.advisory_id, "ecosystem": self.package[0],
+                "package": self.package[1], "ranges": [dict(r) for r in self.ranges_json],
+                "severity": self.severity, "likelihood": self.likelihood,
+                "published_day": self.published_day, "exploited_day": self.exploited_day}
 
 
 class Deployment:
     __slots__ = ("deployment_id", "team_id", "criticality", "windows", "packages",
-                 "last_scan_day", "open")
+                 "last_scan_day", "open", "freezes", "open_ecosystems")
 
     def __init__(self, row):
         self.deployment_id, self.team_id = row["deployment_id"], row["team_id"]
         self.criticality, self.windows = row["criticality"], list(row["windows"])
-        self.packages: dict[str, str] = {}          # package -> running version text
+        self.packages: dict[tuple, str] = {}        # (ecosystem, name) -> running version text
         self.last_scan_day = None
         self.open: dict[str, Exposure] = {}         # advisory id -> open exposure
+        self.freezes: list[tuple[int, int]] = []    # (from, until), inclusive
+        self.open_ecosystems: dict[str, int] = {}   # ecosystem -> open exposures in it
+
+    def opened(self, e: Exposure) -> None:
+        self.open[e.advisory_id] = e
+        self.open_ecosystems[e.package[0]] = self.open_ecosystems.get(e.package[0], 0) + 1
+
+    def closed(self, advisory_id: str) -> None:
+        ecosystem = self.open.pop(advisory_id).package[0]
+        self.open_ecosystems[ecosystem] -= 1
+
+    def frozen(self, day: int) -> bool:
+        return any(start <= day <= until for start, until in self.freezes)
 
     def record(self) -> dict:
         return {"deployment_id": self.deployment_id, "team_id": self.team_id,
                 "criticality": self.criticality, "windows": list(self.windows),
-                "packages": [{"package": p, "version": self.packages[p]}
+                "packages": [{"ecosystem": p[0], "package": p[1], "version": self.packages[p]}
                              for p in sorted(self.packages)],
                 "last_scan_day": self.last_scan_day}
 
 
 def exposure_record(dep: Deployment, e: Exposure, advisory: Advisory, day: int) -> dict:
     return {"deployment_id": dep.deployment_id, "advisory_id": e.advisory_id,
-            "package": e.package, "version": e.version, "opened_day": e.opened_day,
-            "fix_by": e.fix_by, "exploited": advisory.exploited_day is not None,
-            "overdue": day > e.fix_by}
+            "ecosystem": e.package[0], "package": e.package[1], "version": e.version,
+            "opened_day": e.opened_day, "fix_by": e.fix_by,
+            "exploited": advisory.exploited_day is not None, "overdue": day > e.fix_by}
 
 
 class State:  # pylint: disable=too-many-instance-attributes
     def __init__(self):
-        self.reset_body: dict | None = None
         self.callers: dict[str, str] = {}       # token -> caller ("ops", "feed", "scanner", "team:<id>")
         self.held: set[str] = set()             # every token any caller holds or has held
         self.teams: set[str] = set()
         self.deployments: dict[str, Deployment] = {}
-        self.releases: dict[str, list] = {}     # package -> sorted parsed versions
-        self.released: set[tuple[str, str]] = set()
+        self.releases: dict[tuple, list] = {}   # package -> sorted version keys
+        self.release_text: dict[tuple, dict] = {}    # package -> version key -> text as released
+        self.yanked: dict[tuple, set] = {}      # package -> yanked version keys
         self.advisories: dict[str, Advisory] = {}
-        self.by_package: dict[str, list[str]] = {}       # package -> advisory ids
-        self.running: dict[str, set[str]] = {}           # package -> deployments running it
+        self.by_package: dict[tuple, list[str]] = {}     # package -> advisory ids
+        self.running: dict[tuple, set[str]] = {}         # package -> deployments running it
         self.plans: dict[int, dict] = {}
         self.day = 0                                     # highest accepted day
         self.keys: dict[str, dict[str, tuple]] = {}      # caller -> key -> recorded response
-        self.revision = 0                                # bumps on every exposure change
-        self._sorted: tuple[int, list] = (-1, [])
 
     # ---- reading -----------------------------------------------------------------------
 
-    def sorted_exposures(self) -> list[tuple[str, str]]:
-        """Every open exposure as (deployment_id, advisory_id), in spec §9 order."""
-        if self._sorted[0] != self.revision:
-            rows = [(d, a) for d, dep in self.deployments.items() for a in dep.open]
-            rows.sort()
-            self._sorted = (self.revision, rows)
-        return self._sorted[1]
+    def released(self, package: tuple, version_key) -> str | None:
+        """The text a version was released as, or None when it has not been released."""
+        return self.release_text.get(package, {}).get(version_key)
 
-    def exposure_weight(self, dep: Deployment, e: Exposure, day: int) -> int:
-        adv = self.advisories[e.advisory_id]
-        return rules.weight(dep.criticality, adv.severity, adv.exploited_day, day, e.fix_by)
+    def targets(self, package: tuple) -> list:
+        """The released, not yanked version keys of `package`, oldest first."""
+        gone = self.yanked.get(package)
+        found = self.releases.get(package, [])
+        return [v for v in found if v not in gone] if gone else found
 
     def summary(self) -> dict:
         day, count, overdue, exploited, risk = self.day, 0, 0, 0, 0
@@ -125,7 +143,6 @@ class State:  # pylint: disable=too-many-instance-attributes
 
     def _reset(self, body):
         self.__init__()
-        self.reset_body = body
         for team in body["teams"]:
             self.teams.add(team["team_id"])
             self.callers[team["token"]] = "team:" + team["team_id"]
@@ -147,10 +164,18 @@ class State:  # pylint: disable=too-many-instance-attributes
         return {"token": {"role": caller, "day": event["day"]}}
 
     def _release(self, event):
-        package, text = event["package"], event["version"]
-        bisect.insort(self.releases.setdefault(package, []), rules.parse_version(text))
-        self.released.add((package, text))
-        return {"release": {"package": package, "version": text, "day": event["day"]}}
+        package, text = package_of(event), event["version"]
+        v = key(package[0], text)
+        bisect.insort(self.releases.setdefault(package, []), v)
+        self.release_text.setdefault(package, {})[v] = text
+        return {"release": {"ecosystem": package[0], "package": package[1], "version": text,
+                            "day": event["day"]}}
+
+    def _yank(self, event):
+        package, text = package_of(event), event["version"]
+        self.yanked.setdefault(package, set()).add(key(package[0], text))
+        return {"yank": {"ecosystem": package[0], "package": package[1], "version": text,
+                         "day": event["day"]}}
 
     def _advisory(self, event):
         adv = Advisory(event)
@@ -159,11 +184,9 @@ class State:  # pylint: disable=too-many-instance-attributes
         for dep_id in sorted(self.running.get(adv.package, ())):
             dep = self.deployments[dep_id]
             running = dep.packages[adv.package]
-            if rules.inside(rules.parse_version(running), adv.ranges):
-                dep.open[adv.advisory_id] = Exposure(
-                    adv.advisory_id, adv.package, running, event["day"],
-                    rules.fix_by(event["day"], adv.severity))
-                self.revision += 1
+            if rules.inside(key(adv.package[0], running), adv.ranges):
+                dep.opened(Exposure(adv.advisory_id, adv.package, running, event["day"],
+                                    rules.fix_by(event["day"], adv.severity)))
         return {"advisory": adv.record()}
 
     def _exploited(self, event):
@@ -175,26 +198,24 @@ class State:  # pylint: disable=too-many-instance-attributes
         dep, day = self.deployments[event["deployment_id"]], event["day"]
         for package in dep.packages:
             self.running[package].discard(dep.deployment_id)
-        dep.packages = {row["package"]: row["version"] for row in event["packages"]}
+        dep.packages = {package_of(row): row["version"] for row in event["packages"]}
         dep.last_scan_day = day
         holding = {}
         for package, text in dep.packages.items():
             self.running.setdefault(package, set()).add(dep.deployment_id)
-            v = rules.parse_version(text)
+            v = key(package[0], text)
             for advisory_id in self.by_package.get(package, ()):
                 if rules.inside(v, self.advisories[advisory_id].ranges):
                     holding[advisory_id] = (package, text)
         for advisory_id in [a for a in dep.open if a not in holding]:
-            del dep.open[advisory_id]
+            dep.closed(advisory_id)
         for advisory_id, (package, text) in holding.items():
             e = dep.open.get(advisory_id)
             if e is None:
-                dep.open[advisory_id] = Exposure(
-                    advisory_id, package, text, day,
-                    rules.fix_by(day, self.advisories[advisory_id].severity))
+                dep.opened(Exposure(advisory_id, package, text, day,
+                                    rules.fix_by(day, self.advisories[advisory_id].severity)))
             else:
-                e.version = text
-        self.revision += 1
+                e.version = text          # the same exposure, perhaps written another way
         return {"deployment": dep.record()}
 
     def _change(self, event):
@@ -204,6 +225,12 @@ class State:  # pylint: disable=too-many-instance-attributes
         if "windows" in event:
             dep.windows = list(event["windows"])
         return {"deployment": dep.record()}
+
+    def _freeze(self, event):
+        dep = self.deployments[event["deployment_id"]]
+        dep.freezes.append((event["from"], event["until"]))
+        return {"freeze": {"deployment_id": dep.deployment_id, "from": event["from"],
+                           "until": event["until"], "day": event["day"]}}
 
     def _plan(self, event):
         plan = {"day": event["day"], "slots": event["slots"],

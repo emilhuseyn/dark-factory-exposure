@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 
-from . import rules
+from . import rules, versions
 
 
 class Invalid(Exception):
@@ -80,10 +80,20 @@ def package(value, where: str = "package") -> str:
     return value
 
 
-def version(value, where: str = "version") -> tuple:
-    parsed = rules.parse_version(value)
+def ecosystem(body: dict) -> str:
+    """The optional `ecosystem` of a release, an advisory or a scan entry (absent: plain)."""
+    if "ecosystem" not in body:
+        return "plain"
+    value = body["ecosystem"]
+    if not isinstance(value, str) or value not in versions.ECOSYSTEMS:
+        raise Invalid("ecosystem must be one of " + ", ".join(versions.ECOSYSTEMS))
+    return value
+
+
+def version(ecosystem_name: str, value, where: str = "version") -> tuple:
+    parsed = versions.key(ecosystem_name, value)
     if parsed is None:
-        raise Invalid(f"{where} is not a valid version")
+        raise Invalid(f"{where} is not a valid {ecosystem_name} version")
     return parsed
 
 
@@ -101,13 +111,13 @@ def windows(value) -> list:
     return value
 
 
-def ranges(value) -> list:
+def ranges(value, ecosystem_name: str) -> list:
     if not isinstance(value, list) or not 1 <= len(value) <= 10:
         raise Invalid("ranges must hold 1 to 10 ranges")
     for i, r in enumerate(value):
         obj(r, f"ranges[{i}]", ("introduced", "fixed"))
-        introduced = None if r["introduced"] is None else version(r["introduced"], "introduced")
-        fixed = None if r["fixed"] is None else version(r["fixed"], "fixed")
+        introduced = None if r["introduced"] is None else             version(ecosystem_name, r["introduced"], "introduced")
+        fixed = None if r["fixed"] is None else version(ecosystem_name, r["fixed"], "fixed")
         if introduced is not None and fixed is not None and not introduced < fixed:
             raise Invalid("introduced must be older than fixed")
     return value
