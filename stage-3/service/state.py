@@ -86,7 +86,7 @@ def parse_range(ecosystem: str, r: dict) -> tuple:
 class Deployment:
     __slots__ = ("deployment_id", "team_id", "criticality", "windows", "packages",
                  "last_scan_day", "open", "freezes", "open_ecosystems", "via", "exposures",
-                 "settings", "scans")
+                 "settings", "scans", "parsed")
 
     def __init__(self, row):
         self.deployment_id, self.team_id = row["deployment_id"], row["team_id"]
@@ -100,6 +100,7 @@ class Deployment:
         self.exposures: list[Exposure] = []         # every exposure it ever had, oldest first
         self.settings = [(0, (self.criticality, tuple(self.windows)))]   # [(day, (c, w))]
         self.scans: list = []                       # [(day, packages)]
+        self.parsed: dict[tuple, tuple] = {}        # package -> (version text, version key)
 
     def frozen(self, day: int) -> bool:
         return any(start <= day <= until for start, until in self.freezes)
@@ -161,6 +162,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.as_of_floor = 0          # reads of the past start here (after an older import)
         self.keys: dict[str, dict[str, tuple]] = {}      # caller -> key -> recorded response
         self.summaries: dict[int, dict] = {}             # day -> summary as of its end (final)
+        self._containing: dict[tuple, tuple] = {}        # see `containing`
 
     # ---- reading -----------------------------------------------------------------------
 
@@ -259,7 +261,9 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             ((package[0], r["package"]), parse_range(package[0], r["range"])) for r in requires]
         return {"release": {"ecosystem": package[0], "package": package[1], "version": text,
                             "day": event["day"],
-                            "requires": [{"package": r["package"], "range": dict(r["range"])}
+                            "requires": [{"package": r["package"],
+                                          "range": {"introduced": r["range"]["introduced"],
+                                                    "fixed": r["range"]["fixed"]}}
                                          for r in requires]}}
 
     def _yank(self, event):
@@ -298,14 +302,16 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             dep.scans[-1] = (day, dict(dep.packages))
         else:
             dep.scans.append((day, dict(dep.packages)))
-        dep.via = self.tops(dep.packages)
+        known = dep.parsed                 # versions parsed at earlier scans: most stay
+        parsed = {p: known[p][1] if p in known and known[p][0] == text else key(p[0], text)
+                  for p, text in dep.packages.items()}
+        dep.parsed = {p: (dep.packages[p], v) for p, v in parsed.items()}
+        dep.via = self.tops(parsed)
         holding = {}
-        for package, text in dep.packages.items():
+        for package, v in parsed.items():
             self.running.setdefault(package, set()).add(dep.deployment_id)
-            v = key(package[0], text)
-            for advisory_id in self.by_package.get(package, ()):
-                if rules.inside(v, self.advisories[advisory_id].ranges):
-                    holding[advisory_id] = (package, text)
+            for advisory_id in self.containing(package, v):
+                holding[advisory_id] = (package, dep.packages[package])
         for advisory_id in [a for a in dep.open if a not in holding]:
             dep.closed(advisory_id, day)
         for advisory_id, (package, text) in holding.items():
@@ -319,16 +325,35 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             record_change(e.shown, day, (text, tuple(dep.via.get(package, ()))))
         return {"deployment": dep.record()}
 
+    def containing(self, package: tuple, v) -> tuple:
+        """The advisories of `package` whose ranges hold version key `v` (remembered until the
+        package gets another advisory; ranges never change)."""
+        ids = self.by_package.get(package)
+        if not ids:
+            return ()
+        found = self._containing.get((package, v))
+        if found is None or found[0] != len(ids):
+            found = (len(ids), tuple(a for a in ids
+                                     if rules.inside(v, self.advisories[a].ranges)))
+            self._containing[(package, v)] = found
+        return found[1]
+
     def tops(self, running: dict) -> dict:
-        """For each package `running` ({package: version text}) holds, the top-level packages
+        """For each package `running` ({package: version key}) holds, the top-level packages
         that reach it by following requirements between running packages (stage 3), as sorted
         names. A package no top-level package reaches (a cycle) gets none."""
-        edges = {p: [d for d, _ in self.needs(p, key(p[0], text)) if d in running]
-                 for p, text in running.items()}
+        edges = {}
+        for p, v in running.items():
+            found = [d for d, _ in self.needs(p, v) if d in running]
+            if found:
+                edges[p] = found
         required = {d for found in edges.values() for d in found}
         via: dict[tuple, set] = {p: set() for p in running}
         for top in running:
             if top in required:
+                continue
+            if top not in edges:               # requires nothing that runs: reaches itself
+                via[top].add(top[1])
                 continue
             seen, stack = set(), [top]
             while stack:
@@ -336,7 +361,7 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
                 if p not in seen:
                     seen.add(p)
                     via[p].add(top[1])
-                    stack.extend(edges[p])
+                    stack.extend(edges.get(p, ()))
         return {p: sorted(names) for p, names in via.items()}
 
     def _change(self, event):
@@ -358,7 +383,10 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         self.as_of_floor = event["day"]
 
     def _plan(self, event):
+        # Answers are built in a fixed key order: a replayed event (journalled with sorted
+        # keys) must render the same bytes as the live one.
         plan = {"day": event["day"], "slots": event["slots"],
-                "upgrades": [dict(u) for u in event["upgrades"]]}
+                "upgrades": [{k: u[k] for k in ("deployment_id", "ecosystem", "package", "version")
+                              if k in u} for u in event["upgrades"]]}
         self.plans[event["day"]] = plan
         return {"plan": plan}

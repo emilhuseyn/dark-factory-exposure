@@ -104,13 +104,21 @@ class Service:
 
     @staticmethod
     def replay(records) -> State:
+        """The state a journal's records make. A record keeps what a retry needs: the request
+        body's digest and the response, whose text is left out (None) when it is what applying
+        the record's event returns; it is made again here. Records of older stages hold the
+        body itself and the response text as that stage sent it."""
         state = State()
         for record in records:
+            answer = None
             if record["e"] is not None:
-                state.apply(record["e"])
+                answer = state.apply(record["e"])
             if record["k"] is not None:
                 caller, key, path, body, status, response = record["k"]
-                state.keys.setdefault(caller, {})[key] = (path, body, status, response)
+                if response is None:       # made into text when a retry asks for it
+                    response = answer
+                state.keys.setdefault(caller, {})[key] = (path, transfer.body_digest(body),
+                                                          status, response)
         return state
 
     # ---- entry -------------------------------------------------------------------------
@@ -192,11 +200,15 @@ class Service:
         `decide(body)` checks the state the request needs (raising `Refusal`) and returns the
         event to apply."""
         body, key = self.body(raw, headers, check)
-        body_text = canonical(body)
+        digest = transfer.body_digest(canonical(body))
         recorded = self.state.keys.get(caller, {}).get(key)
         if recorded is not None:
-            if recorded[0] == path and recorded[1] == body_text:
-                return recorded[2], RawJson(recorded[3])
+            if recorded[0] == path and recorded[1] == digest:
+                text = recorded[3]
+                if not isinstance(text, str):          # replayed: rendered on first use
+                    text = transfer.response_text(text)
+                    self.state.keys[caller][key] = (*recorded[:3], text)
+                return recorded[2], RawJson(text)
             raise Refusal(409, "idempotency_key_reuse",
                           "this key was used for a different request")
         try:
@@ -210,12 +222,13 @@ class Service:
             status = event.pop("_status", 200)
             response = self.state.apply(event)
         text = transfer.response_text(response)
+        kept = None if event is not None else text    # an accepted event's answer is remade
         try:
-            self.journal.append({"e": event, "k": [caller, key, path, body_text, status, text]})
+            self.journal.append({"e": event, "k": [caller, key, path, digest, status, kept]})
         except BaseException:  # the state in memory is ahead of the disk: start again from disk
             log.exception("journal write failed")
             os._exit(70)
-        self.state.keys.setdefault(caller, {})[key] = (path, body_text, status, text)
+        self.state.keys.setdefault(caller, {})[key] = (path, digest, status, text)
         return status, RawJson(text)
 
     # ---- test endpoints -------------------------------------------------------------------
@@ -236,17 +249,18 @@ class Service:
                                                     self.journal.digest.hexdigest()))
         if path == "/_test/import" and method == "POST":
             try:
-                records, older = transfer.read(v.parse_json(raw))
+                records, texts, older = transfer.read(transfer.parse(raw))
                 state = self.replay(records)
                 if older:      # the past before the import cannot be read (stage 3, Upgrades)
-                    records.append({"e": {"t": "floor", "day": state.day}, "k": None})
-                    state.apply(records[-1]["e"])
+                    floor = {"e": {"t": "floor", "day": state.day}, "k": None}
+                    state.apply(floor["e"])
+                    texts = [*texts, canonical(floor)]
             except (v.Invalid, transfer.NotAnExport) as e:
                 raise invalid(f"not an export of this service: {e}") from None
             except Exception:  # pylint: disable=broad-exception-caught
                 raise invalid("not an export of this service: the records do not replay") \
                     from None
-            self.journal.replace([canonical(r) for r in records])
+            self.journal.replace(texts)
             self.state = state
             return 204, None
         if path in ("/_test/reset", "/_test/export", "/_test/import"):

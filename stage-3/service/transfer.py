@@ -6,6 +6,10 @@ version 2 (the stage-2 service: releases require nothing) and version 1 (the sta
 every package is `plain`, and the responses it completed are kept byte for byte as the
 stage-1 service sent them). After importing an older version, reads of the past start at the
 highest day the document records.
+
+A version-3 record keeps a request body's sha256 (enough to recognise a retry) and leaves out
+the text of a response that applying its event returns: replaying the records makes it again,
+byte for byte, with this stage's records. Versions 1 and 2 hold both texts.
 """
 from __future__ import annotations
 
@@ -55,6 +59,27 @@ def export_text(texts: list[str], digest_hex: str) -> str:
         FORMAT, VERSION, ",".join(texts), digest_hex)
 
 
+def _no_constant(name):
+    raise NotAnExport(f"{name} is not JSON")
+
+
+def parse(raw: bytes):
+    """An export document as JSON. Its digest is checked next, so the stricter parsing of
+    request bodies (duplicate fields) is not needed here."""
+    try:
+        return json.loads(raw.decode("utf-8"), parse_constant=_no_constant)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        raise NotAnExport("not JSON") from None
+
+
+def body_digest(body_text: str) -> str:
+    """What a record keeps of a request body to recognise a retry: its digest (stage-3
+    records), made from the canonical body text that older stages' records hold."""
+    if body_text.startswith("sha256:"):
+        return body_text
+    return "sha256:" + hashlib.sha256(body_text.encode("utf-8")).hexdigest()
+
+
 def response_text(response) -> str | None:
     """How a response body is sent and recorded."""
     return None if response is None else json.dumps(response, separators=(",", ":"))
@@ -79,9 +104,9 @@ def _from_stage1(record: dict) -> dict:
             "k": [caller, key, path, body, status, response_text(_stage1_order(response))]}
 
 
-def read(doc) -> tuple[list[dict], bool]:
-    """The records of an export document, checked, and whether it comes from an older stage's
-    service; raises NotAnExport."""
+def read(doc) -> tuple[list[dict], list[str], bool]:
+    """The records of an export document, checked, their canonical texts as this service
+    journals them, and whether it comes from an older stage's service; raises NotAnExport."""
     if not isinstance(doc, dict) or set(doc) != {"format", "version", "records", "digest"} \
             or doc["format"] != FORMAT or type(doc["version"]) is not int \
             or doc["version"] not in SALTS or not isinstance(doc["records"], list) \
@@ -99,4 +124,5 @@ def read(doc) -> tuple[list[dict], bool]:
         raise NotAnExport("the records do not start with a reset")
     if doc["version"] == 1:
         records = [_from_stage1(r) for r in records]
-    return records, doc["version"] < VERSION
+        texts = [canonical(r) for r in records]
+    return records, texts, doc["version"] < VERSION

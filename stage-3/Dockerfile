@@ -1,4 +1,4 @@
-# The Exposure service, stage 1. Standard library only: nothing is fetched at run time.
+# The Exposure service, stage 3. Standard library only: nothing is fetched at run time.
 FROM python:3.12-slim
 WORKDIR /app
 COPY service ./service

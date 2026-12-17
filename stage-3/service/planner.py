@@ -113,22 +113,26 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         """The first requirement of or on a moved package that would not hold once the plan's
         upgrades of the deployment and `extra` are carried out: (holder, required, range), or
         None."""
-        run = self.running[deployment_id]
-        moved = {**self.moved[deployment_id], **extra}
-        versions = run.versions
-
-        def now(p):
-            return moved.get(p, versions.get(p))
-
-        for m in moved:
-            for d, wanted in self.state.needs(m, moved[m]):
-                there = now(d)
+        run, needs = self.running[deployment_id], self.state.needs
+        moved, versions = self.moved[deployment_id], run.versions
+        # The plan's own upgrades of the deployment already keep rule 3, so only requirements
+        # of or on a package of `extra` can be broken (`extra` never holds a moved package).
+        for c, cv in extra.items():                       # what the new releases require
+            for d, wanted in needs(c, cv):
+                there = extra.get(d) or moved.get(d) or versions.get(d)
                 if there is None or not rules.inside(there, [wanted]):
-                    return m, d, wanted
-            for holder in run.requirers.get(m, ()):
-                for d, wanted in self.state.needs(holder, now(holder)):
-                    if d == m and not rules.inside(moved[m], [wanted]):
+                    return c, d, wanted
+        for c, cv in extra.items():                       # what requires the moved packages
+            for holder in run.requirers.get(c, ()):
+                if holder in extra or holder in moved:
+                    continue
+                for d, wanted in needs(holder, versions[holder]):
+                    if d == c and not rules.inside(cv, [wanted]):
                         return holder, d, wanted
+            for m, mv in moved.items():
+                for d, wanted in needs(m, mv):
+                    if d == c and not rules.inside(cv, [wanted]):
+                        return m, d, wanted
         return None
 
     def allows(self, deployment_id: str, extra: dict) -> bool:
@@ -168,38 +172,54 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         that rule 3 lets join the plan, or None; with `most`, of at most that many upgrades.
         A search that fails without ever running out of slots fails again until the plan
         moves something else on the deployment, so that failure is remembered."""
-        memo = (deployment_id, package, tuple(targets), most,
-                frozenset(self.moved[deployment_id].items()))
-        if memo in self._no_set:
-            return None
-        seen, short = set(), [False]
+        plan_now = frozenset(self.moved[deployment_id].items())
+        for v in targets:
+            memo = (deployment_id, package, v, most, plan_now)
+            if memo in self._no_set:
+                continue
+            found, short = self.mend_search(deployment_id, [{package: v}], most=most, first=True)
+            if found:
+                return found[0]
+            if not short:
+                self._no_set.add(memo)
+        return None
 
-        def search(chosen: dict):
+    def mend_search(self, deployment_id: str, starts: list, most: int | None = None,
+                    first: bool = False, nodes: int | None = None, newest_first: bool = False,
+                    enough: int | None = None):
+        """Depth-first over sets of upgrades of the deployment, from each of `starts`: a set
+        that keeps rule 3 within the slots is found; otherwise its first broken requirement is
+        mended each way (`mends`), each package moved at most once. Returns (the sets found,
+        whether a set was cut for want of slots). `most` caps a set's size, `first` stops at
+        the first set, `nodes` caps the sets tried, `enough` stops after that many sets."""
+        found, seen, short = [], set(), False
+        stack = list(reversed(starts))
+        while stack:
+            chosen = stack.pop()
             frozen = frozenset(chosen.items())
             if frozen in seen:
-                return None
+                continue
             seen.add(frozen)
+            if nodes is not None:
+                if nodes <= 0:
+                    break
+                nodes -= 1
             if self.used + self.cost(chosen) > self.slots:
-                short[0] = True
-                return None
+                short = True
+                continue
             problem = self.broken(deployment_id, chosen)
             if problem is None:
-                return chosen
+                found.append(chosen)
+                if first or (enough is not None and len(found) >= enough):
+                    break
+                continue
             if most is not None and len(chosen) >= most:
-                return None
-            for p, v in self.mends(deployment_id, problem, chosen):
-                found = search({**chosen, p: v})
-                if found:
-                    return found
-            return None
-
-        for v in targets:
-            found = search({package: v})
-            if found:
-                return found
-        if not short[0]:
-            self._no_set.add(memo)
-        return None
+                continue
+            options = self.mends(deployment_id, problem, chosen)
+            if newest_first:
+                options.sort(key=lambda m: m[1], reverse=True)
+            stack.extend({**chosen, p: v} for p, v in reversed(options))
+        return found, short
 
     def closers(self, deployment_id: str, e) -> list:
         """Versions rule 3 could move the exposed package to that close the exposure."""
@@ -236,9 +256,11 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         items.sort(key=lambda item: item[:3])
         return [(deployment_id, e) for _, deployment_id, _, e in items]
 
-    def fill(self, items=None) -> None:
+    def fill(self) -> None:
         """Rule 4: while slots are free, add closing sets until no exposure has one."""
-        items = self.ranked() if items is None else items
+        if self.used >= self.slots:
+            return
+        items = self.ranked()
         changed = True
         while changed and self.used < self.slots:
             changed = False
@@ -296,24 +318,7 @@ class Plan:  # pylint: disable=too-many-instance-attributes
     def all_closing_sets(self, deployment_id: str, package: tuple, targets, most: int) -> list:
         """Every closing set of at most `most` upgrades rule 3 lets join the plan (each set
         reached by mending broken requirements; all the smallest ones are among them)."""
-        found, seen = [], set()
-
-        def search(chosen: dict):
-            frozen = frozenset(chosen.items())
-            if frozen in seen or self.used + self.cost(chosen) > self.slots:
-                return
-            seen.add(frozen)
-            problem = self.broken(deployment_id, chosen)
-            if problem is None:
-                found.append(dict(chosen))
-                return
-            if len(chosen) < most:
-                for p, v in self.mends(deployment_id, problem, chosen):
-                    search({**chosen, p: v})
-
-        for v in targets:
-            search({package: v})
-        return found
+        return self.mend_search(deployment_id, [{package: v} for v in targets], most=most)[0]
 
 
 # ---- the default planner --------------------------------------------------------------
@@ -376,24 +381,8 @@ class Best:  # pylint: disable=too-many-instance-attributes
     def _sets(self, deployment_id: str, package, target) -> list:
         """Sets of upgrades that move `package` to `target` and keep rule 3 on their own,
         found by mending broken requirements (newest choices first), a bounded number."""
-        p, found, seen = self.p, [], set()
-        budget = [SET_SEARCH_NODES]
-
-        def search(chosen: dict):
-            frozen = frozenset(chosen.items())
-            if frozen in seen or budget[0] <= 0 or len(found) >= 4:
-                return
-            seen.add(frozen)
-            budget[0] -= 1
-            problem = p.broken(deployment_id, chosen)
-            if problem is None:
-                found.append(dict(chosen))
-                return
-            for q, v in sorted(p.mends(deployment_id, problem, chosen), key=lambda m: m[1],
-                               reverse=True):
-                search({**chosen, q: v})
-
-        search({package: target})
+        found, _ = self.p.mend_search(deployment_id, [{package: target}], nodes=SET_SEARCH_NODES,
+                                      newest_first=True, enough=4)
         return found
 
     def _consider(self, dep) -> None:
