@@ -1,0 +1,478 @@
+"""The HTTP API: routing, callers, validation, retries and the order of checks (spec §4).
+
+`Service.handle` serves one request under one lock, so concurrent requests act in some serial
+order. A request that changes state is applied and written to the journal before its response
+leaves (spec §2: every response sent stays true after a restart; see journal.py). A recorded response
+is kept as the exact text that was sent, so a retry gets the same bytes.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+from urllib.parse import parse_qs, unquote
+
+from . import dashboard, planner, rules, transfer
+from . import validate as v
+from .journal import Journal, canonical
+from .state import State, exposure_record
+from .versions import ECOSYSTEMS
+
+log = logging.getLogger("exposure")
+
+KEY_LIMIT = 200
+SLOW = 0.25          # seconds: a request slower than this is logged
+
+
+class RawJson(str):
+    """A response body that is already JSON text."""
+
+
+class Html(str):
+    """A response body that is an HTML page."""
+
+
+class Refusal(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status, self.code, self.message = status, code, message
+
+    def body(self) -> dict:
+        return {"error": {"code": self.code, "message": self.message}}
+
+
+def not_found(what: str) -> Refusal:
+    return Refusal(404, "not_found", what)
+
+
+def invalid(why: str) -> Refusal:
+    return Refusal(422, "validation_failed", why)
+
+
+# (method, path shape) -> (handler name, callers allowed). "{}" marks an id in the path.
+ROUTES = {
+    ("POST", ("tokens",)): ("post_token", {"ops"}),
+    ("POST", ("releases",)): ("post_release", {"feed"}),
+    ("POST", ("yanks",)): ("post_yank", {"feed"}),
+    ("POST", ("advisories",)): ("post_advisory", {"feed"}),
+    ("POST", ("advisories", "{}", "exploited")): ("post_exploited", {"feed"}),
+    ("GET", ("advisories", "{}")): ("get_advisory", {"ops"}),
+    ("POST", ("deployments", "{}", "scans")): ("post_scan", {"scanner"}),
+    ("GET", ("deployments", "{}")): ("get_deployment", {"ops", "team"}),
+    ("POST", ("deployments", "{}", "changes")): ("post_change", {"ops"}),
+    ("POST", ("freezes",)): ("post_freeze", {"ops", "team"}),
+    ("GET", ("exposures",)): ("get_exposures", {"ops", "team"}),
+    ("POST", ("plans",)): ("post_plan", {"ops"}),
+    ("GET", ("summary",)): ("get_summary", {"ops"}),
+}
+
+
+def match(segments: list[str]):
+    """(shape, ids) of the route `segments` names, or None."""
+    for _, shape in ROUTES:
+        if len(shape) == len(segments) and all(
+                s == "{}" or s == seg for s, seg in zip(shape, segments)):
+            return shape, [seg for s, seg in zip(shape, segments) if s == "{}"]
+    return None
+
+
+def role_of(caller: str) -> str:
+    return "team" if caller.startswith("team:") else caller
+
+
+class Service:
+    def __init__(self, data_dir: str, planner_mode: str = "best"):
+        self.lock = threading.Lock()
+        self.planner_mode = planner_mode
+        self.journal = Journal(data_dir)
+        self.state = self.replay(json.loads(t) for t in self.journal.load())
+
+    # ---- state from records ------------------------------------------------------------
+
+    @staticmethod
+    def replay(records) -> State:
+        state = State()
+        for record in records:
+            if record["e"] is not None:
+                state.apply(record["e"])
+            if record["k"] is not None:
+                caller, key, path, body, status, response = record["k"]
+                state.keys.setdefault(caller, {})[key] = (path, body, status, response)
+        return state
+
+    # ---- entry -------------------------------------------------------------------------
+
+    def handle(self, method: str, target: str, headers, raw: bytes) -> tuple[int, object]:
+        """Serve one request: (status, body: dict, RawJson, Html or None)."""
+        path, _, query = target.partition("?")
+        if path == "/dashboard":
+            if method != "GET":
+                return 405, Refusal(405, "method_not_allowed", "use GET").body()
+            return 200, Html(dashboard.PAGE)
+        started = time.monotonic()
+        self.journal.last_write = 0.0
+        try:
+            with self.lock:
+                waited = time.monotonic() - started
+                return self._dispatch(method, path, query, headers, raw)
+        except Refusal as r:
+            return r.status, r.body()
+        finally:
+            took = time.monotonic() - started
+            if took > SLOW:
+                log.warning("slow %s %s: %.0f ms (lock wait %.0f ms, journal %.0f ms)",
+                            method, path, took * 1000, waited * 1000,
+                            self.journal.last_write * 1000)
+
+    def _dispatch(self, method, path, query, headers, raw):
+        if path == "/health":
+            if method != "GET":
+                raise Refusal(405, "method_not_allowed", "use GET")
+            return 200, {"status": "ok"}
+        if path.startswith("/_test/"):
+            return self._test(method, path, raw)
+        segments = [unquote(s) for s in path.strip("/").split("/")] if path.strip("/") else []
+        if path != "/" + "/".join(path.strip("/").split("/")):
+            raise not_found("no such route")
+        found = match(segments)
+        if found is None:
+            raise not_found("no such route")
+        shape, ids = found
+        if (method, shape) not in ROUTES:
+            raise Refusal(405, "method_not_allowed", f"{method} is not allowed here")
+        name, allowed = ROUTES[(method, shape)]
+        caller = self.caller(headers)
+        if role_of(caller) not in allowed:
+            raise Refusal(403, "forbidden", "this caller may not make this call")
+        return getattr(self, name)(caller=caller, ids=ids, path=path, query=query,
+                                   headers=headers, raw=raw)
+
+    def caller(self, headers) -> str:
+        auth = headers.get("Authorization")
+        if not auth:
+            raise Refusal(401, "unauthenticated", "missing bearer token")
+        scheme, _, token = auth.partition(" ")
+        if scheme.lower() != "bearer" or not token:
+            raise Refusal(401, "unauthenticated", "missing bearer token")
+        caller = self.state.callers.get(token)
+        if caller is None:
+            raise Refusal(401, "unauthenticated", "unknown token")
+        return caller
+
+    # ---- the steps every state change takes ------------------------------------------------
+
+    def body(self, raw: bytes, headers, check) -> tuple[dict, str]:
+        """The validated body and the Idempotency-Key (spec §4 step 'the body')."""
+        try:
+            body = v.parse_json(raw)
+            check(body)
+            key = headers.get("Idempotency-Key")
+            if key is None or not 1 <= len(key) <= KEY_LIMIT:
+                raise v.Invalid("Idempotency-Key must be 1 to 200 characters")
+        except v.Invalid as e:
+            raise invalid(str(e)) from None
+        return body, key
+
+    def change(self, caller, path, raw, headers, check, decide):
+        """Body → repeated key → stale_time → state → apply, journal, answer.
+
+        `decide(body)` checks the state the request needs (raising `Refusal`) and returns the
+        event to apply."""
+        body, key = self.body(raw, headers, check)
+        body_text = canonical(body)
+        recorded = self.state.keys.get(caller, {}).get(key)
+        if recorded is not None:
+            if recorded[0] == path and recorded[1] == body_text:
+                return recorded[2], RawJson(recorded[3])
+            raise Refusal(409, "idempotency_key_reuse",
+                          "this key was used for a different request")
+        try:
+            if body["day"] < self.state.day:
+                raise Refusal(409, "stale_time",
+                              f"day {body['day']} is before day {self.state.day}")
+            event = decide(body)
+        except Refusal as r:
+            status, response, event = r.status, r.body(), None
+        else:
+            status = event.pop("_status", 200)
+            response = self.state.apply(event)
+        text = transfer.response_text(response)
+        try:
+            self.journal.append({"e": event, "k": [caller, key, path, body_text, status, text]})
+        except BaseException:  # the state in memory is ahead of the disk: start again from disk
+            log.exception("journal write failed")
+            os._exit(70)
+        self.state.keys.setdefault(caller, {})[key] = (path, body_text, status, text)
+        return status, RawJson(text)
+
+    # ---- test endpoints -------------------------------------------------------------------
+
+    def _test(self, method, path, raw):
+        if path == "/_test/reset" and method == "POST":
+            try:
+                body = v.reset_body(v.parse_json(raw))
+            except v.Invalid as e:
+                raise invalid(str(e)) from None
+            record = {"e": {"t": "reset", "body": body}, "k": None}
+            state = self.replay([record])
+            self.journal.replace([canonical(record)])
+            self.state = state
+            return 204, None
+        if path == "/_test/export" and method == "GET":
+            return 200, RawJson(transfer.export_text(self.journal.lines))
+        if path == "/_test/import" and method == "POST":
+            try:
+                records = transfer.read(v.parse_json(raw))
+                state = self.replay(records)
+            except (v.Invalid, transfer.NotAnExport) as e:
+                raise invalid(f"not an export of this service: {e}") from None
+            except Exception:  # pylint: disable=broad-exception-caught
+                raise invalid("not an export of this service: the records do not replay") \
+                    from None
+            self.journal.replace([canonical(r) for r in records])
+            self.state = state
+            return 204, None
+        if path in ("/_test/reset", "/_test/export", "/_test/import"):
+            raise Refusal(405, "method_not_allowed", f"{method} is not allowed here")
+        raise not_found("no such route")
+
+    # ---- callers' requests ---------------------------------------------------------------
+
+    def deployment(self, caller, deployment_id):
+        dep = self.state.deployments.get(deployment_id)
+        if dep is None or (caller.startswith("team:") and dep.team_id != caller[5:]):
+            raise not_found(f"no deployment {deployment_id}")
+        return dep
+
+    def post_token(self, caller, path, raw, headers, **_):
+        def check(body):
+            v.obj(body, "the body", ("token", "day"), ("role", "team_id"))
+            v.text(body["token"], "token")
+            v.day(body)
+            if ("role" in body) == ("team_id" in body):
+                raise v.Invalid("name exactly one of role and team_id")
+            if "role" in body and body["role"] not in ("feed", "scanner"):
+                raise v.Invalid("role must be feed or scanner")
+            if "team_id" in body:
+                v.identifier(body["team_id"], "team_id")
+
+        def decide(body):
+            if "team_id" in body and body["team_id"] not in self.state.teams:
+                raise not_found(f"no team {body['team_id']}")
+            if body["token"] in self.state.held:
+                raise Refusal(409, "token_taken", "this token is or was in use")
+            who = body["role"] if "role" in body else "team:" + body["team_id"]
+            return {"t": "token", "caller": who, "token": body["token"], "day": body["day"]}
+        return self.change(caller, path, raw, headers, check, decide)
+
+    @staticmethod
+    def check_release(body):
+        """A release or a yank: {ecosystem?, package, version, day}."""
+        v.obj(body, "the body", ("package", "version", "day"), ("ecosystem",))
+        v.version(v.ecosystem(body), body["version"])
+        v.package(body["package"])
+        v.day(body)
+
+    def post_release(self, caller, path, raw, headers, **_):
+        def decide(body):
+            ecosystem = v.ecosystem(body)
+            package = (ecosystem, body["package"])
+            if self.state.released(package, v.version(ecosystem, body["version"])) is not None:
+                raise Refusal(409, "already_released", "this version is already released")
+            return {"t": "release", "ecosystem": ecosystem, "package": body["package"],
+                    "version": body["version"], "day": body["day"], "_status": 201}
+        return self.change(caller, path, raw, headers, self.check_release, decide)
+
+    def post_yank(self, caller, path, raw, headers, **_):
+        def decide(body):
+            ecosystem = v.ecosystem(body)
+            package = (ecosystem, body["package"])
+            version_key = v.version(ecosystem, body["version"])
+            text = self.state.released(package, version_key)
+            if text is None:
+                raise Refusal(409, "unknown_release", "this version has not been released")
+            if version_key in self.state.yanked.get(package, ()):
+                raise Refusal(409, "already_yanked", "this release is already yanked")
+            return {"t": "yank", "ecosystem": ecosystem, "package": body["package"],
+                    "version": text, "day": body["day"]}
+        return self.change(caller, path, raw, headers, self.check_release, decide)
+
+    def post_advisory(self, caller, path, raw, headers, **_):
+        fields = ("advisory_id", "package", "ranges", "severity", "likelihood", "day")
+
+        def check(body):
+            v.obj(body, "the body", fields, ("ecosystem",))
+            v.identifier(body["advisory_id"], "advisory_id")
+            v.package(body["package"])
+            v.ranges(body["ranges"], v.ecosystem(body))
+            v.integer(body["severity"], "severity", 0, 100)
+            v.integer(body["likelihood"], "likelihood", 0, 1000)
+            v.day(body)
+
+        def decide(body):
+            if body["advisory_id"] in self.state.advisories:
+                raise Refusal(409, "already_exists", "this advisory is already published")
+            return {"t": "advisory", "ecosystem": v.ecosystem(body),
+                    **{f: body[f] for f in fields}, "_status": 201}
+        return self.change(caller, path, raw, headers, check, decide)
+
+    def post_exploited(self, caller, ids, path, raw, headers, **_):
+        advisory_id = ids[0]
+        if advisory_id not in self.state.advisories:
+            raise not_found(f"no advisory {advisory_id}")
+
+        def check(body):
+            v.obj(body, "the body", ("day",))
+            v.day(body)
+
+        def decide(body):
+            if self.state.advisories[advisory_id].exploited_day is not None:
+                raise Refusal(409, "already_exploited", "this advisory is already flagged")
+            return {"t": "exploited", "advisory_id": advisory_id, "day": body["day"]}
+        return self.change(caller, path, raw, headers, check, decide)
+
+    def get_advisory(self, ids, **_):
+        adv = self.state.advisories.get(ids[0])
+        if adv is None:
+            raise not_found(f"no advisory {ids[0]}")
+        return 200, {"advisory": adv.record()}
+
+    def post_scan(self, caller, ids, path, raw, headers, **_):
+        deployment_id = ids[0]
+        self.deployment(caller, deployment_id)
+
+        def check(body):
+            v.obj(body, "the body", ("day", "packages"))
+            v.day(body)
+            if not isinstance(body["packages"], list):
+                raise v.Invalid("packages must be a list")
+            seen = set()
+            for i, row in enumerate(body["packages"]):
+                v.obj(row, f"packages[{i}]", ("package", "version"), ("ecosystem",))
+                ecosystem = v.ecosystem(row)
+                v.package(row["package"])
+                v.version(ecosystem, row["version"])
+                if (ecosystem, row["package"]) in seen:
+                    raise v.Invalid(f"{ecosystem} {row['package']} is listed twice")
+                seen.add((ecosystem, row["package"]))
+
+        def decide(body):
+            rows = []
+            for row in body["packages"]:
+                ecosystem = v.ecosystem(row)
+                package = (ecosystem, row["package"])
+                if self.state.released(package, v.version(ecosystem, row["version"])) is None:
+                    raise Refusal(409, "unknown_release",
+                                  f"{ecosystem} {row['package']} {row['version']} "
+                                  "is not released")
+                rows.append({"ecosystem": ecosystem, "package": row["package"],
+                             "version": row["version"]})
+            return {"t": "scan", "deployment_id": deployment_id, "day": body["day"],
+                    "packages": rows}
+        return self.change(caller, path, raw, headers, check, decide)
+
+    def get_deployment(self, caller, ids, **_):
+        return 200, {"deployment": self.deployment(caller, ids[0]).record()}
+
+    def post_change(self, caller, ids, path, raw, headers, **_):
+        deployment_id = ids[0]
+        self.deployment(caller, deployment_id)
+
+        def check(body):
+            v.obj(body, "the body", ("day",), ("criticality", "windows"))
+            v.day(body)
+            if "criticality" not in body and "windows" not in body:
+                raise v.Invalid("a change needs criticality or windows")
+            if "criticality" in body:
+                v.criticality(body["criticality"])
+            if "windows" in body:
+                v.windows(body["windows"])
+
+        def decide(body):
+            return {"t": "change", "deployment_id": deployment_id,
+                    **{k: body[k] for k in ("day", "criticality", "windows") if k in body}}
+        return self.change(caller, path, raw, headers, check, decide)
+
+    def post_freeze(self, caller, path, raw, headers, **_):
+        def check(body):
+            v.obj(body, "the body", ("deployment_id", "from", "until", "day"))
+            v.identifier(body["deployment_id"], "deployment_id")
+            day = v.day(body)
+            start = v.integer(body["from"], "from", day)
+            v.integer(body["until"], "until", start)
+
+        def decide(body):
+            self.deployment(caller, body["deployment_id"])
+            return {"t": "freeze", "deployment_id": body["deployment_id"], "from": body["from"],
+                    "until": body["until"], "day": body["day"], "_status": 201}
+        return self.change(caller, path, raw, headers, check, decide)
+
+    def get_exposures(self, caller, query, **_):
+        params = parse_qs(query, keep_blank_values=True)
+
+        def one(name):
+            values = params.get(name)
+            return None if not values else values[0]
+
+        state = self.state
+        deployment_id = one("deployment_id")
+        if deployment_id is not None:
+            deps = [self.deployment(caller, deployment_id).deployment_id]
+        elif caller.startswith("team:"):
+            deps = sorted(d.deployment_id for d in state.deployments.values()
+                          if d.team_id == caller[5:])
+        else:
+            deps = sorted(state.deployments)
+        limit_text, after_text, ecosystem = one("limit"), one("after"), one("ecosystem")
+        limit = 100
+        if limit_text is not None:
+            if not (limit_text.isascii() and limit_text.isdigit()) or \
+                    not 1 <= int(limit_text) <= 500:
+                raise invalid("limit must be 1 to 500")
+            limit = int(limit_text)
+        after = None
+        if after_text is not None:
+            parts = after_text.split("/")
+            if len(parts) != 2 or not all(rules.is_id(p) for p in parts):
+                raise invalid("after must be <deployment_id>/<advisory_id>")
+            after = tuple(parts)
+        if ecosystem is not None and ecosystem not in ECOSYSTEMS:
+            raise invalid("ecosystem must be one of " + ", ".join(ECOSYSTEMS))
+        rows, more = [], False
+        for deployment_id in deps:
+            if after is not None and deployment_id < after[0]:
+                continue
+            dep = state.deployments[deployment_id]
+            if ecosystem is not None and not dep.open_ecosystems.get(ecosystem):
+                continue
+            for advisory_id in sorted(dep.open):
+                e = dep.open[advisory_id]
+                if (after is not None and (deployment_id, advisory_id) <= after) or \
+                        (ecosystem is not None and e.package[0] != ecosystem):
+                    continue
+                if len(rows) == limit:
+                    more = True
+                    break
+                rows.append(exposure_record(dep, e, state.advisories[advisory_id], state.day))
+            if more:
+                break
+        return 200, {"exposures": rows, "has_more": more}
+
+    def post_plan(self, caller, path, raw, headers, **_):
+        def check(body):
+            v.obj(body, "the body", ("day", "slots"))
+            v.day(body)
+            v.integer(body["slots"], "slots", 0, 1000)
+
+        def decide(body):
+            if body["day"] in self.state.plans:
+                raise Refusal(409, "already_planned", f"day {body['day']} already has a plan")
+            upgrades = planner.plan(self.state, body["day"], body["slots"], self.planner_mode)
+            return {"t": "plan", "day": body["day"], "slots": body["slots"],
+                    "upgrades": upgrades, "_status": 201}
+        return self.change(caller, path, raw, headers, check, decide)
+
+    def get_summary(self, **_):
+        return 200, self.state.summary()
