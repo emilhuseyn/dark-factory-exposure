@@ -344,6 +344,6 @@ def test_T3_a_release_cannot_change_via_releases_are_immutable(fresh):
     release(fresh, "wren", "libz", "1.0.0", []).expect(201)
     release(fresh, "wren", "api", "1.0.0", [req("libz")]).expect(201)
     fresh.scan_items("d1", [("wren", "libz", "1.0.0"), ("wren", "api", "1.0.0")], 1).expect(200)
-    fresh.adv("A1", "wren", "libz", [rng(None, None)], 50).expect(201)
+    fresh.adv("A1", "wren", "libz", [rng(None, None)], 50, 10, 1).expect(201)
     release(fresh, "wren", "api", "1.0.0+x", []).expect(409, "already_released")        # cannot re-release without requires
     assert vias(fresh) == {("d1", "A1"): ["api"]}
