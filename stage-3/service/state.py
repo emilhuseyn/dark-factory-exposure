@@ -135,6 +135,20 @@ class Deployment:
                 "last_scan_day": last_scan_day}
 
 
+class Answer:
+    """A scan's answer, the deployment as the scan left it, made into a body only when it is
+    sent or asked for again (a journal replay makes thousands that are never asked for)."""
+    __slots__ = ("dep", "criticality", "windows", "packages", "last_scan_day")
+
+    def __init__(self, dep, criticality, windows, packages, last_scan_day):
+        self.dep, self.criticality, self.windows = dep, criticality, windows
+        self.packages, self.last_scan_day = packages, last_scan_day
+
+    def build(self) -> dict:
+        return {"deployment": self.dep._record(  # pylint: disable=protected-access
+            self.criticality, self.windows, self.packages, self.last_scan_day)}
+
+
 def exposure_row(dep: Deployment, e: Exposure, adv: Advisory, version: str, via: list,
                  day: int) -> dict:
     return {"deployment_id": dep.deployment_id, "advisory_id": e.advisory_id,
@@ -293,28 +307,49 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
         return {"advisory": adv.record()}
 
     def _scan(self, event):
+        """A scan replaces what the deployment runs. Only the packages it changes (added,
+        dropped, or at another version or spelling) can open or close exposures; `via` is
+        worked out again only when the requirements between running packages change."""
         dep, day = self.deployments[event["deployment_id"]], event["day"]
-        for package in dep.packages:
-            self.running[package].discard(dep.deployment_id)
-        dep.packages = {package_of(row): row["version"] for row in event["packages"]}
+        old = dep.packages
+        if "packages" in event:            # the whole list (stage-1 and stage-2 journals)
+            new = {package_of(row): row["version"] for row in event["packages"]}
+        else:                              # what changed since the previous scan
+            new = dict(old)
+            for ecosystem, name in event["drop"]:
+                del new[(ecosystem, name)]
+            for ecosystem, name, text in event["set"]:
+                new[(ecosystem, name)] = text
+        dropped = [p for p in old if p not in new]
+        changed = [p for p, text in new.items() if old.get(p) != text]
+        parsed = dep.parsed
+        structural = bool(dropped) or not old
+        for p in dropped:
+            self.running[p].discard(dep.deployment_id)
+            del parsed[p]
+        for p in changed:
+            v = key(p[0], new[p])
+            if p in parsed:
+                structural = structural or self.required(p, parsed[p][1]) != self.required(p, v)
+            else:
+                structural = True
+                self.running.setdefault(p, set()).add(dep.deployment_id)
+            parsed[p] = (new[p], v)
+        dep.packages = new
         dep.last_scan_day = day
         if dep.scans and dep.scans[-1][0] == day:      # the day's latest scan is what stood
-            dep.scans[-1] = (day, dict(dep.packages))
+            dep.scans[-1] = (day, new)
         else:
-            dep.scans.append((day, dict(dep.packages)))
-        known = dep.parsed                 # versions parsed at earlier scans: most stay
-        parsed = {p: known[p][1] if p in known and known[p][0] == text else key(p[0], text)
-                  for p, text in dep.packages.items()}
-        dep.parsed = {p: (dep.packages[p], v) for p, v in parsed.items()}
-        dep.via = self.tops(parsed)
-        holding = {}
-        for package, v in parsed.items():
-            self.running.setdefault(package, set()).add(dep.deployment_id)
-            for advisory_id in self.containing(package, v):
-                holding[advisory_id] = (package, dep.packages[package])
-        for advisory_id in [a for a in dep.open if a not in holding]:
+            dep.scans.append((day, new))
+        if structural:
+            dep.via = self.tops({p: kv[1] for p, kv in parsed.items()})
+        touched = set(changed) | set(dropped)
+        holding = {a: p for p in changed for a in self.containing(p, parsed[p][1])}
+        for advisory_id in [a for a, e in dep.open.items()
+                            if e.package in touched and a not in holding]:
             dep.closed(advisory_id, day)
-        for advisory_id, (package, text) in holding.items():
+        for advisory_id, package in holding.items():
+            text = new[package]
             e = dep.open.get(advisory_id)
             if e is None:
                 e = Exposure(advisory_id, package, text, day,
@@ -323,7 +358,15 @@ class State:  # pylint: disable=too-many-instance-attributes,too-many-public-met
             else:
                 e.version = text          # the same exposure, perhaps written another way
             record_change(e.shown, day, (text, tuple(dep.via.get(package, ()))))
-        return {"deployment": dep.record()}
+        if structural:                     # `via` may have moved for the other exposures too
+            for advisory_id, e in dep.open.items():
+                if advisory_id not in holding:
+                    record_change(e.shown, day, (e.version, tuple(dep.via.get(e.package, ()))))
+        return Answer(dep, dep.criticality, tuple(dep.windows), new, day)
+
+    def required(self, package: tuple, v) -> frozenset:
+        """The packages the release of `package` at version key `v` requires (names only)."""
+        return frozenset(d for d, _ in self.needs(package, v))
 
     def containing(self, package: tuple, v) -> tuple:
         """The advisories of `package` whose ranges hold version key `v` (remembered until the

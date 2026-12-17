@@ -27,6 +27,11 @@ KEY_LIMIT = 200
 SLOW = 0.25          # seconds: a request slower than this is logged
 
 
+def built(answer):
+    """An answer as a body: some (a scan's) are made only when needed (see state.Answer)."""
+    return answer.build() if hasattr(answer, "build") else answer
+
+
 def settle_memory() -> None:
     """Run after a response has been sent. The state lives long and keeps growing (the past is
     kept), and a full garbage collection over it took 0.2-0.3 s at full volume, landing inside
@@ -206,7 +211,7 @@ class Service:
             if recorded[0] == path and recorded[1] == digest:
                 text = recorded[3]
                 if not isinstance(text, str):          # replayed: rendered on first use
-                    text = transfer.response_text(text)
+                    text = transfer.response_text(built(text))
                     self.state.keys[caller][key] = (*recorded[:3], text)
                 return recorded[2], RawJson(text)
             raise Refusal(409, "idempotency_key_reuse",
@@ -220,7 +225,7 @@ class Service:
             status, response, event = r.status, r.body(), None
         else:
             status = event.pop("_status", 200)
-            response = self.state.apply(event)
+            response = built(self.state.apply(event))
         text = transfer.response_text(response)
         kept = None if event is not None else text    # an accepted event's answer is remade
         try:
@@ -401,7 +406,7 @@ class Service:
                 seen.add((ecosystem, row["package"]))
 
         def decide(body):
-            rows = []
+            running = {}
             for row in body["packages"]:
                 ecosystem = v.ecosystem(row)
                 package = (ecosystem, row["package"])
@@ -409,10 +414,13 @@ class Service:
                     raise Refusal(409, "unknown_release",
                                   f"{ecosystem} {row['package']} {row['version']} "
                                   "is not released")
-                rows.append({"ecosystem": ecosystem, "package": row["package"],
-                             "version": row["version"]})
+                running[package] = row["version"]
+            # The event keeps what changed since the deployment's previous scan (most scans
+            # change one package): the journal and the export stay small over a long history.
+            before = self.state.deployments[deployment_id].packages
             return {"t": "scan", "deployment_id": deployment_id, "day": body["day"],
-                    "packages": rows}
+                    "drop": [list(p) for p in before if p not in running],
+                    "set": [[*p, text] for p, text in running.items() if before.get(p) != text]}
         return self.change(caller, path, raw, headers, check, decide)
 
     def get_deployment(self, caller, ids, query, **_):
