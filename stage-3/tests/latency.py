@@ -53,6 +53,9 @@ def main():
     ap.add_argument("--image")
     ap.add_argument("--planner", default="best")
     ap.add_argument("--port", type=int, default=18521)
+    ap.add_argument("--all-windows", action="store_true",
+                    help="every deployment open every day, none frozen, for the whole quarter (the worst case for rule 4)")
+    ap.add_argument("--big-plans", type=int, default=4, help="consecutive plans with slots=1000 at the end")
     a = ap.parse_args()
     w3 = load_world()
     image = a.image or f"exposure-latency:{uuid.uuid4().hex[:6]}"
@@ -85,6 +88,17 @@ def main():
 
             http = Timed(url)
             quarter = w3.make_quarter(a.seed, profile=profile, **w3.largest(profile))
+            if a.all_windows:
+                for d in quarter["reset"]["deployments"]:
+                    d["windows"] = list(range(7))
+                for events in quarter["days"]:
+                    events["freezes"] = []
+                    kept = []
+                    for ch in events.get("changes", []):
+                        ch.pop("windows", None)
+                        if len(ch) > 1:
+                            kept.append(ch)
+                    events["changes"] = kept
             world = w3.World(quarter, http, 3)
             err = None
             try:
@@ -102,7 +116,7 @@ def main():
             top = world.accepted
             ops = {"Authorization": f"Bearer {world.ops}"}
             big = []
-            for i, slots in enumerate((1000, 1000)):
+            for i, slots in enumerate((1000,) * a.big_plans):
                 t = time.monotonic()
                 r = c.post("/plans", json={"day": top + 1 + i, "slots": slots},
                            headers={**ops, "Idempotency-Key": f"lat-{uuid.uuid4().hex}"})
