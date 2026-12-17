@@ -11,51 +11,51 @@ Seats: B builder, T tester, R reviewer. Evidence: `T:` tester check in `stage-2/
 
 | # | Requirement | Section | Seat | Evidence | Status |
 |---|---|---|---|---|---|
-| S1 | Stage-1 behaviour (lines 1–59) still holds; the stage-1 suite still passes | intro | B | H suite 1, T (stage-1 checks carried forward) | open |
-| E1 | `ecosystem` ∈ {plain, wren, heron, crane}, optional on releases, advisories and each scan entry; absent ⇒ `plain`; any other value (including null, non-string, wrong case) → 422 | Ecosystems | B | T:ecosystem-field | open |
-| E2 | A package is (ecosystem, name): the same name in two ecosystems is two packages, each with its own releases, advisories and exposures; one deployment may run both | Ecosystems | B | T:two-ecosystems | open |
-| E3 | Every record that names a package carries `ecosystem` beside it (release, advisory, deployment packages, exposure, plan upgrade), including `plain` | Ecosystems | B | T:records-carry-ecosystem | open |
-| E4 | Deployment `packages` ordered by ecosystem name, then package name (string order) | Ecosystems | B | T:package-order | open |
-| E5 | A scan listing the same (ecosystem, package) twice → 422; the same name in two ecosystems is allowed | Ecosystems, §8 | B | T:scan-duplicates | open |
-| E6 | `GET /exposures?ecosystem=` filters to that ecosystem; any other value → 422; combines with `deployment_id`, `limit`, `after` | Ecosystems | B | T:exposure-ecosystem-filter | open |
-| V1 | Version text is validated in the package's ecosystem (release, range bounds in the advisory's ecosystem, scan entry); invalid or longer than 64 characters → 422 | Versions | B | T:version-grammar-per-ecosystem | open |
-| V2 | "Number": decimal, ≤ 9 digits, no leading zero (except crane digit runs, which may have leading zeros, ≤ 9 digits) | Versions | B | T:numbers | open |
-| V3 | wren grammar: `N.N.N[-pre][+build]`; identifiers `[0-9A-Za-z-]+` separated by dots; an all-digit pre-release identifier must be a number (no leading zero); build identifiers may have leading zeros; empty identifiers → 422 | wren | B | T:wren-grammar | open |
-| V4 | wren order: core numerically; release > pre-release; pre-release identifiers left to right (numeric vs numeric as numbers, alnum vs alnum as strings, numeric NEWER than alnum: `1.0.0-alpha` < `1.0.0-1`); shorter prefix is older; build ignored | wren | B | T:wren-order | open |
-| V5 | heron grammar: `[N!]N(.N){0,4}` then at most one of `aN`, `bN`, `rcN`, `.postN`, `.devN` | heron | B | T:heron-grammar | open |
-| V6 | heron order: epoch; release padded with zeros (`2.0` = `2.0.0`); suffix `.dev` < `a` < `b` < `rc` < none < `.post`; same kind by number | heron | B | T:heron-order | open |
-| V7 | crane grammar: `[N:]upstream[-revision]`; upstream starts with a digit; upstream and revision from `[0-9A-Za-z.+~]`; digit runs ≤ 9 digits, leading zeros allowed; no revision ⇒ revision `0` | crane | B | T:crane-grammar | open |
-| V8 | crane order: epoch, upstream, revision; alternating non-digit/digit runs; digit runs numerically (empty = 0); non-digit runs char by char with `~` < end < letters < `.` < `+`, letters as strings | crane | B | T:crane-order | open |
-| V9 | "Same version" = neither older; every rule (duplicate release, unknown_release, ranges, newer-than, rule 3 "released") uses it, not text equality | Versions | B | T:same-version | open |
-| V10 | Records keep the request's text: release as released, ranges as published, deployment packages and exposure `version` as the latest scan wrote them, upgrade as the plan wrote it | Versions | B | T:spelling-kept | open |
-| V11 | Range validation in the ecosystem order: when both bounds set, `introduced` older than `fixed` (same version → 422) | Versions, §3 | B | T:range-validation | open |
-| V12 | A rescan with the same version written differently keeps the exposure open (same `opened_day`/`fix_by`) and shows the new text | Versions, §9 | B | T:respelled-scan | open |
-| P1 | Slot cost: upgrades of one non-plain package to the same version (any spelling) share one slot across deployments; each plain upgrade costs one slot | Plans | B | T:slot-cost, Q | open |
-| P2 | Rule 3: slots used ≤ `slots`; ≤ 1 upgrade per deployment and package | Plans | B | T:plan-rule3, Q | open |
-| P3 | Rule 4 counts slots: fewer than `slots` slots used only when no further rule-3 upgrade would close an open exposure | Plans | B | T:plan-rule4, Q | open |
-| P4 | Planner beats the stage-2 starting policy on every sampled quarter, audits clean, < 1 s per plan at full volume | Starting policy | B | Q | open |
-| P5 | `PLANNER=start` follows the stage-2 starting policy exactly: §14 ranking; target = oldest version that closes the exposure and keeps slots ≤ `slots` (so free riders joining an existing group continue after slots are full); exposures with no such version passed over; walk to the end; upgrade names the release as released | Starting policy | B | Q | open |
-| Y1 | `POST /yanks` (feed, Idempotency-Key): ecosystem optional; version must be a released version (same version) else `409 unknown_release`; already yanked → `409 already_yanked`; `200 {"yank": {ecosystem, package, version as released, day}}` | Yanked | B | T:yanks | open |
-| Y2 | From the yank on, no plan upgrades to the yanked release (any spelling); a scan may still report it | Yanked | B | T:yank-excluded, Q | open |
-| Y3 | Yanks follow day/stale_time, auth (only feed), idempotency and check-order rules | Yanked, §3–§12 | B | T:yanks | open |
-| F1 | `POST /freezes` (own team or ops, Idempotency-Key): `{deployment_id, from, until, day}`; `from` ≥ `day`, `until` ≥ `from` else 422; unknown or foreign deployment → 404; `201 {"freeze": {...}}` | Freezes | B | T:freezes | open |
-| F2 | On every day from `from` to `until` (inclusive) of any freeze, plans have no upgrade of that deployment | Freezes | B | T:freeze-plan, Q | open |
-| F3 | Team callers now make POSTs: their idempotency keys are scoped to the team; feed/scanner/ops cannot see them | Freezes, §12 | B | T:idempotency | open |
-| X1 | Export/import includes ecosystems, yanks and freezes; import of the service's own export restores everything | §13 | B | T:export-import | open |
-| X2 | `POST /_test/import` accepts a stage-1 service export (stage-1/ revision 8ab80f9): every package `plain`, the quarter continues where it stopped, and responses completed before the export replay exactly as they were (stage-1 shape) | Upgrades | B | T:stage1-import (export from the stage-1 image, import into stage 2) | open |
-| X3 | Any other foreign or tampered document → 422, changes nothing | §13 | B | T:export-import | open |
-| D1 | `GET /dashboard` 200 HTML without a token; served by the service; loads nothing from any other host (inline or same-origin assets) | Dashboard | B | UI, T:dashboard-static | open |
-| D2 | `dashboard-token` input, `dashboard-open` button reading the fleet with that token | Dashboard | B | UI | open |
-| D3 | `dashboard-refresh` reads again, keeping token and ecosystem filter | Dashboard | B | UI | open |
-| D4 | `dashboard-error` visible with a message when the token is not the ops token (unknown, team, feed, scanner, empty); no fleet part shown then; absent/hidden otherwise | Dashboard | B | UI | open |
-| D5 | `summary-day`, `summary-open-exposures`, `summary-overdue`, `summary-exploited-open`, `summary-risk` show the five summary fields as plain decimal integers | Dashboard | B | UI | open |
-| D6 | `exposures-ecosystem` select with five options: "" and the four ecosystems; choosing shows the matching exposures | Dashboard | B | UI | open |
-| D7 | `exposures` container whose children are the rows: the first 50 of `GET /exposures` in the chosen ecosystem, in order | Dashboard | B | UI | open |
-| D8 | Per row: `exposure-{d}/{a}`, `-package` ("heron libz"), `-version`, `-due` (fix_by integer), `-state` (exploited > overdue > open) | Dashboard | B | UI | open |
-| D9 | Before a successful open, no `summary-*` or `exposure-*` element is visible; after a failed open none is visible either | Dashboard | B | UI | open |
-| D10 | Presentation: coherent, presentation-ready, responsive (narrow and wide viewports), clear loading, empty-list and error states | job (judging) | B | R visual review, UI screenshots | open |
-| G1 | Folder `stage-2/` self-contained (Dockerfile, RUN.md, source), no `.git`, LF; built from the stage-1 code | job | B | H isolated, R | open |
-| G2 | `stage-2/` holds the stage-2 solution, not a later one | job | B, L | L (stage 3 spec unopened) | open |
+| S1 | Stage-1 behaviour (lines 1–59) still holds; the stage-1 suite still passes | intro | B | H suite 1, T (stage-1 checks carried forward) | met (647ae22) |
+| E1 | `ecosystem` ∈ {plain, wren, heron, crane}, optional on releases, advisories and each scan entry; absent ⇒ `plain`; any other value (including null, non-string, wrong case) → 422 | Ecosystems | B | T:ecosystem-field | met (647ae22) |
+| E2 | A package is (ecosystem, name): the same name in two ecosystems is two packages, each with its own releases, advisories and exposures; one deployment may run both | Ecosystems | B | T:two-ecosystems | met (647ae22) |
+| E3 | Every record that names a package carries `ecosystem` beside it (release, advisory, deployment packages, exposure, plan upgrade), including `plain` | Ecosystems | B | T:records-carry-ecosystem | met (647ae22) |
+| E4 | Deployment `packages` ordered by ecosystem name, then package name (string order) | Ecosystems | B | T:package-order | met (647ae22) |
+| E5 | A scan listing the same (ecosystem, package) twice → 422; the same name in two ecosystems is allowed | Ecosystems, §8 | B | T:scan-duplicates | met (647ae22) |
+| E6 | `GET /exposures?ecosystem=` filters to that ecosystem; any other value → 422; combines with `deployment_id`, `limit`, `after` | Ecosystems | B | T:exposure-ecosystem-filter | met (647ae22) |
+| V1 | Version text is validated in the package's ecosystem (release, range bounds in the advisory's ecosystem, scan entry); invalid or longer than 64 characters → 422 | Versions | B | T:version-grammar-per-ecosystem | met (647ae22) |
+| V2 | "Number": decimal, ≤ 9 digits, no leading zero (except crane digit runs, which may have leading zeros, ≤ 9 digits) | Versions | B | T:numbers | met (647ae22) |
+| V3 | wren grammar: `N.N.N[-pre][+build]`; identifiers `[0-9A-Za-z-]+` separated by dots; an all-digit pre-release identifier must be a number (no leading zero); build identifiers may have leading zeros; empty identifiers → 422 | wren | B | T:wren-grammar | met (647ae22) |
+| V4 | wren order: core numerically; release > pre-release; pre-release identifiers left to right (numeric vs numeric as numbers, alnum vs alnum as strings, numeric NEWER than alnum: `1.0.0-alpha` < `1.0.0-1`); shorter prefix is older; build ignored | wren | B | T:wren-order | met (647ae22) |
+| V5 | heron grammar: `[N!]N(.N){0,4}` then at most one of `aN`, `bN`, `rcN`, `.postN`, `.devN` | heron | B | T:heron-grammar | met (647ae22) |
+| V6 | heron order: epoch; release padded with zeros (`2.0` = `2.0.0`); suffix `.dev` < `a` < `b` < `rc` < none < `.post`; same kind by number | heron | B | T:heron-order | met (647ae22) |
+| V7 | crane grammar: `[N:]upstream[-revision]`; upstream starts with a digit; upstream and revision from `[0-9A-Za-z.+~]`; digit runs ≤ 9 digits, leading zeros allowed; no revision ⇒ revision `0` | crane | B | T:crane-grammar | met (647ae22) |
+| V8 | crane order: epoch, upstream, revision; alternating non-digit/digit runs; digit runs numerically (empty = 0); non-digit runs char by char with `~` < end < letters < `.` < `+`, letters as strings | crane | B | T:crane-order | met (647ae22) |
+| V9 | "Same version" = neither older; every rule (duplicate release, unknown_release, ranges, newer-than, rule 3 "released") uses it, not text equality | Versions | B | T:same-version | met (647ae22) |
+| V10 | Records keep the request's text: release as released, ranges as published, deployment packages and exposure `version` as the latest scan wrote them, upgrade as the plan wrote it | Versions | B | T:spelling-kept | met (647ae22) |
+| V11 | Range validation in the ecosystem order: when both bounds set, `introduced` older than `fixed` (same version → 422) | Versions, §3 | B | T:range-validation | met (647ae22) |
+| V12 | A rescan with the same version written differently keeps the exposure open (same `opened_day`/`fix_by`) and shows the new text | Versions, §9 | B | T:respelled-scan | met (647ae22) |
+| P1 | Slot cost: upgrades of one non-plain package to the same version (any spelling) share one slot across deployments; each plain upgrade costs one slot | Plans | B | T:slot-cost, Q | met (647ae22) |
+| P2 | Rule 3: slots used ≤ `slots`; ≤ 1 upgrade per deployment and package | Plans | B | T:plan-rule3, Q | met (647ae22) |
+| P3 | Rule 4 counts slots: fewer than `slots` slots used only when no further rule-3 upgrade would close an open exposure | Plans | B | T:plan-rule4, Q | met (647ae22) |
+| P4 | Planner beats the stage-2 starting policy on every sampled quarter, audits clean, < 1 s per plan at full volume | Starting policy | B | Q | met (647ae22) |
+| P5 | `PLANNER=start` follows the stage-2 starting policy exactly: §14 ranking; target = oldest version that closes the exposure and keeps slots ≤ `slots` (so free riders joining an existing group continue after slots are full); exposures with no such version passed over; walk to the end; upgrade names the release as released | Starting policy | B | Q | met (647ae22) |
+| Y1 | `POST /yanks` (feed, Idempotency-Key): ecosystem optional; version must be a released version (same version) else `409 unknown_release`; already yanked → `409 already_yanked`; `200 {"yank": {ecosystem, package, version as released, day}}` | Yanked | B | T:yanks | met (647ae22) |
+| Y2 | From the yank on, no plan upgrades to the yanked release (any spelling); a scan may still report it | Yanked | B | T:yank-excluded, Q | met (647ae22) |
+| Y3 | Yanks follow day/stale_time, auth (only feed), idempotency and check-order rules | Yanked, §3–§12 | B | T:yanks | met (647ae22) |
+| F1 | `POST /freezes` (own team or ops, Idempotency-Key): `{deployment_id, from, until, day}`; `from` ≥ `day`, `until` ≥ `from` else 422; unknown or foreign deployment → 404; `201 {"freeze": {...}}` | Freezes | B | T:freezes | met (647ae22) |
+| F2 | On every day from `from` to `until` (inclusive) of any freeze, plans have no upgrade of that deployment | Freezes | B | T:freeze-plan, Q | met (647ae22) |
+| F3 | Team callers now make POSTs: their idempotency keys are scoped to the team; feed/scanner/ops cannot see them | Freezes, §12 | B | T:idempotency | met (647ae22) |
+| X1 | Export/import includes ecosystems, yanks and freezes; import of the service's own export restores everything | §13 | B | T:export-import | met (647ae22) |
+| X2 | `POST /_test/import` accepts a stage-1 service export (stage-1/ revision 8ab80f9): every package `plain`, the quarter continues where it stopped, and responses completed before the export replay exactly as they were (stage-1 shape) | Upgrades | B | T:stage1-import (export from the stage-1 image, import into stage 2) | met (647ae22) |
+| X3 | Any other foreign or tampered document → 422, changes nothing | §13 | B | T:export-import | met (647ae22) |
+| D1 | `GET /dashboard` 200 HTML without a token; served by the service; loads nothing from any other host (inline or same-origin assets) | Dashboard | B | UI, T:dashboard-static | met (647ae22) |
+| D2 | `dashboard-token` input, `dashboard-open` button reading the fleet with that token | Dashboard | B | UI | met (647ae22) |
+| D3 | `dashboard-refresh` reads again, keeping token and ecosystem filter | Dashboard | B | UI | met (647ae22) |
+| D4 | `dashboard-error` visible with a message when the token is not the ops token (unknown, team, feed, scanner, empty); no fleet part shown then; absent/hidden otherwise | Dashboard | B | UI | met (647ae22) |
+| D5 | `summary-day`, `summary-open-exposures`, `summary-overdue`, `summary-exploited-open`, `summary-risk` show the five summary fields as plain decimal integers | Dashboard | B | UI | met (647ae22) |
+| D6 | `exposures-ecosystem` select with five options: "" and the four ecosystems; choosing shows the matching exposures | Dashboard | B | UI | met (647ae22) |
+| D7 | `exposures` container whose children are the rows: the first 50 of `GET /exposures` in the chosen ecosystem, in order | Dashboard | B | UI | met (647ae22) |
+| D8 | Per row: `exposure-{d}/{a}`, `-package` ("heron libz"), `-version`, `-due` (fix_by integer), `-state` (exploited > overdue > open) | Dashboard | B | UI | met (647ae22) |
+| D9 | Before a successful open, no `summary-*` or `exposure-*` element is visible; after a failed open none is visible either | Dashboard | B | UI | met (647ae22) |
+| D10 | Presentation: coherent, presentation-ready, responsive (narrow and wide viewports), clear loading, empty-list and error states | job (judging) | B | R visual review, UI screenshots | met (647ae22) |
+| G1 | Folder `stage-2/` self-contained (Dockerfile, RUN.md, source), no `.git`, LF; built from the stage-1 code | job | B | H isolated, R | met (647ae22) |
+| G2 | `stage-2/` holds the stage-2 solution, not a later one | job | B, L | L (stage 3 spec unopened) | met (647ae22) |
 
 ## Decisions
 
@@ -89,4 +89,19 @@ Seats: B builder, T tester, R reviewer. Evidence: `T:` tester check in `stage-2/
 - R14 (X2) A stage-1 export (stage-1 format, salt and digest) stays accepted next to the stage-2 format. A tampered stage-1 document → 422. Every recorded stage-1 response, refusals included, replays byte for byte. New requests after the import are answered in stage-2 shape.
 - R15 (P4) Plans stay under 1 s at full volume with all four ecosystems, yanks and freezes. A dashboard filter that matches few exposures stays fast (no full scan per request).
 - R16 (build hint) Differentially fuzz the version parser and comparator against `world_2.order` as a dev check only. The service never imports it.
-- Tester found a defect in 4c7a356: a version given as a JSON list or object (release, range bound, scan entry, yank) answered 500 instead of 422 (TypeError: unhashable type in the cached parser). This also broke stage-1 line 13. Routed to the builder; open until a new revision passes test_L13_non_string_versions_rejected and test_V1_non_string_versions_rejected.
+- Tester found a defect in 4c7a356: a version given as a JSON list or object (release, range bound, scan entry, yank) answered 500 instead of 422 (TypeError: unhashable type in the cached parser). This also broke stage-1 line 13. Routed to the builder unchanged; the reviewer withdrew ACCEPT and rejected 4c7a356. Fixed in 647ae22 (type check before the cached parser); closed by the tester (704/704 incl. a list/object sweep of every body field) and the reviewer (diff read, sweep, probes).
+
+## Stage 2 evidence on 647ae22dc3fab1262cc8e91b1a411e70a43a229f
+
+The service code is final at 647ae22. Later commits touch only `tests/` and this file.
+
+- Reviewer ACCEPT 647ae22 (after REJECT of 4c7a356): isolated harness C:/df-run/checks/s2-review-2, suite 1 8/8, suite 2 12/12 including the browser dashboard check, stage 3 fails as it should. Own differential fuzz of the version parser and comparator against world_2.order: 560,000 checks, 0 differences. About 44 API probes, X2 byte-for-byte replay, kill -9 probe. Code read of E-D8 durability. Dashboard screenshots in 5 states at 375 and 1280 px (C:/df-run/reviewer/shots-s2/).
+- Tester (checks at ff098af, outputs C:/df-run/checks/t-s2-1/): functional 704/704 (all ledger lines, D1–D10 in a real browser, wrong-type sweep of every body field), docker 9/9, X2 + load + small quarters 19/19.
+- Quarter scores vs PLANNER=start (world_2, same planner on 4c7a356): seed 1 55.7, 2 56.7, 3 64.0, 4 72.6, 5 63.1, largest-2 64.2, largest-3 62.8 (mean 62.7). Slowest response 0.091 s; every audit clean.
+
+## Known gaps
+
+- Line 59 / E-D8: write-before-reply and the torn tail are covered by the reviewer's code reading plus the kill -9 checks. A host crash may lose the last ~20 ms (accepted, outside the spec's failure model).
+- D10 presentation is judged by the reviewer's screenshots; code checks cover only overflow, viewport and title.
+- Non-blocking: the dashboard renders integers with String(number), which loses precision above 2^53. Not reachable at this data volume.
+- Process: the builder committed 647ae22 on the tester's all-clear before the lead's. The tester's images were already built from 4c7a356, so no evidence was affected.
