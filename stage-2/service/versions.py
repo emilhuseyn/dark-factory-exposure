@@ -96,9 +96,14 @@ def _crane(text):
 _PARSERS = {"plain": _plain, "wren": _wren, "heron": _heron, "crane": _crane}
 
 
-@functools.lru_cache(maxsize=65536)
 def key(ecosystem: str, text) -> tuple | None:
-    """The comparable key of `text` in `ecosystem`, or None when it is not a version there."""
+    """The comparable key of `text` in `ecosystem`, or None when it is not a version there
+    (including anything that is not a string: a list or an object from a request body)."""
     if not isinstance(text, str) or not text.isascii() or len(text) > LONGEST:
         return None
+    return _parsed(ecosystem, text)
+
+
+@functools.lru_cache(maxsize=65536)
+def _parsed(ecosystem: str, text: str) -> tuple | None:
     return _PARSERS[ecosystem](text)

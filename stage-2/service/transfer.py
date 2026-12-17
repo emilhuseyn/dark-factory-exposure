@@ -17,7 +17,11 @@ VERSION = 2
 SALTS = {1: b"exposure-export-v1\n", 2: b"exposure-export-v2\n"}
 
 # Stage-1 responses were sent with keys in the order its code built them. A stage-1 export
-# stores them with sorted keys; this order restores the bytes it sent.
+# stores them with sorted keys; this order restores the bytes it sent. It mirrors the response
+# builders of the stage-1 service at revision 8ab80f9 (stage-1/service/state.py `record()`s
+# and `_token`/`_release`/`_plan`, api.py `Refusal.body`): every key any stage-1 response
+# carries, ranked so that each object's keys come out in the order that code wrote them.
+# Keys not listed would sort last, alphabetically; stage-1 sends none.
 STAGE1_KEY_ORDER = {name: rank for rank, name in enumerate((
     "error", "code", "message", "release", "advisory", "deployment", "token", "plan",
     "advisory_id", "deployment_id", "team_id", "role", "criticality", "windows", "package",

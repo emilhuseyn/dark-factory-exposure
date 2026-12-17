@@ -54,7 +54,8 @@
   th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
   th { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .4px;
        background: #f8f9fc; }
-  td.num { font-variant-numeric: tabular-nums; }
+  td.c-due { font-variant-numeric: tabular-nums; }
+  td.c-due-label { display: none; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
   .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: 12px;
            font-weight: 700; letter-spacing: .3px; }
@@ -70,12 +71,22 @@
     .controls > * { flex: 1 1 100%; }
     .controls button { width: 100%; }
     .card .value { font-size: 22px; }
+    .panel.list { padding: 12px 0 4px; }
+    .panel.list .section-head { padding: 0 12px; }
+    /* one exposure in two short lines: "d001 ADV-0068 ... [open]" / "heron lib007 3.6a1 due 107" */
     thead { display: none; }
-    table, tbody, tr, td { display: block; width: 100%; }
-    tr { border: 1px solid var(--line); border-radius: 8px; margin-bottom: 10px; padding: 6px 0; }
-    td { border: 0; padding: 4px 12px; display: flex; justify-content: space-between; gap: 12px; }
-    td::before { content: attr(data-label); color: var(--muted); font-size: 12px; font-weight: 600;
-                 text-transform: uppercase; letter-spacing: .4px; }
+    table, tbody { display: block; }
+    tr { display: grid; grid-template-columns: auto auto minmax(0, 1fr) auto auto;
+         column-gap: 8px; row-gap: 2px; align-items: baseline; padding: 8px 12px;
+         border-bottom: 1px solid var(--line); }
+    td { border: 0; padding: 0; font-size: 13px; min-width: 0; overflow-wrap: anywhere; }
+    td.c-dep { grid-row: 1; grid-column: 1; font-weight: 650; }
+    td.c-adv { grid-row: 1; grid-column: 2; color: var(--muted); }
+    td.c-state { grid-row: 1; grid-column: 4 / span 2; justify-self: end; }
+    td.c-pkg { grid-row: 2; grid-column: 1 / span 2; }
+    td.c-ver { grid-row: 2; grid-column: 3; }
+    td.c-due-label { display: block; grid-row: 2; grid-column: 4; color: var(--muted); font-size: 12px; }
+    td.c-due { grid-row: 2; grid-column: 5; text-align: right; }
   }
 </style>
 </head>
@@ -123,7 +134,7 @@
         <div class="value" data-testid="summary-risk"></div></div>
     </section>
 
-    <section class="panel" aria-label="Exposures">
+    <section class="panel list" aria-label="Exposures">
       <div class="section-head">
         <h2>Open exposures</h2>
         <span id="count"></span>
@@ -174,9 +185,9 @@
       });
   }
 
-  function cell(row, label, testid, content) {
+  function cell(row, kind, testid, content) {
     var td = document.createElement("td");
-    td.setAttribute("data-label", label);
+    td.className = "c-" + kind;
     if (testid) { td.setAttribute("data-testid", testid); }
     if (content instanceof Node) { td.appendChild(content); } else { td.textContent = content; }
     row.appendChild(td);
@@ -199,17 +210,18 @@
       var id = "exposure-" + e.deployment_id + "/" + e.advisory_id;
       var tr = document.createElement("tr");
       tr.setAttribute("data-testid", id);
-      cell(tr, "Deployment", null, e.deployment_id);
-      cell(tr, "Advisory", null, e.advisory_id);
-      cell(tr, "Package", id + "-package", e.ecosystem + " " + e.package);
+      cell(tr, "dep", null, e.deployment_id);
+      cell(tr, "adv", null, e.advisory_id);
+      cell(tr, "pkg", id + "-package", e.ecosystem + " " + e.package);
       var version = document.createElement("code");
       version.textContent = e.version;
-      cell(tr, "Version", id + "-version", version);
-      cell(tr, "Fix by", id + "-due", String(e.fix_by)).className = "num";
+      cell(tr, "ver", id + "-version", version);
+      cell(tr, "due-label", null, "due");           // shown only in the narrow layout
+      cell(tr, "due", id + "-due", String(e.fix_by));
       var state = stateOf(e), badge = document.createElement("span");
       badge.className = "badge " + state;
       badge.textContent = state;
-      cell(tr, "State", id + "-state", badge);
+      cell(tr, "state", id + "-state", badge);
       return tr;
     });
     rows.replaceChildren.apply(rows, made);

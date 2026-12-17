@@ -116,9 +116,11 @@ def ranges(value, ecosystem_name: str) -> list:
         raise Invalid("ranges must hold 1 to 10 ranges")
     for i, r in enumerate(value):
         obj(r, f"ranges[{i}]", ("introduced", "fixed"))
-        introduced = None if r["introduced"] is None else             version(ecosystem_name, r["introduced"], "introduced")
-        fixed = None if r["fixed"] is None else version(ecosystem_name, r["fixed"], "fixed")
-        if introduced is not None and fixed is not None and not introduced < fixed:
+        bounds = {}
+        for name in ("introduced", "fixed"):
+            if r[name] is not None:
+                bounds[name] = version(ecosystem_name, r[name], name)
+        if len(bounds) == 2 and not bounds["introduced"] < bounds["fixed"]:
             raise Invalid("introduced must be older than fixed")
     return value
 
