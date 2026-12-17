@@ -51,7 +51,7 @@ staggered), `R` review / code reading.
 
 ## Bad results caught
 
-(none yet)
+- Builder measured on 9a32ea10: the default planner with slots=1000 takes 2.8 s (over the 1 s limit; the spec allows slots up to 1,000), and the export at the end of a largest quarter is 52.8 MB, taking 407 ms to build. Treated as a defect before the tester measured it. Fix in preparation: requirement checks limited to a set's own packages, compact journal records. The replay of successful responses is re-rendered from events, which needs a byte-for-byte recheck.
 
 ## Reviewer sharpenings (binding, added after the ledger challenge)
 
