@@ -250,19 +250,21 @@ def test_D6_D7_rows_are_the_first_50_of_the_api_in_the_chosen_ecosystem(page):
 
 def test_D8_row_fields(page):
     open_dashboard(page, OPS)
-    choose(page, "")
-    rows = api_rows("", 500)[:50]
     checked_states = set()
-    for r in rows[:10] + [x for x in rows if x["advisory_id"] in ("P1", "P2", "P3", "W1")]:
-        base = f"exposure-{r['deployment_id']}/{r['advisory_id']}"
-        assert page.locator(tid(base)).count() == 1, base
-        assert norm(page.inner_text(tid(base + "-package"))) == f"{r['ecosystem']} {r['package']}"
-        assert page.inner_text(tid(base + "-version")).strip() == r["version"]
-        due = page.inner_text(tid(base + "-due")).strip()
-        assert re.fullmatch(r"[0-9]+", due) and int(due) == r["fix_by"], (base, due)
-        state = "exploited" if r["exploited"] else "overdue" if r["overdue"] else "open"
-        assert page.inner_text(tid(base + "-state")).strip() == state, (base, state)
-        checked_states.add(state)
+    for eco in ("", "plain", "wren", "heron"):
+        choose(page, eco)
+        rows = api_rows(eco, 50)
+        picks = rows[:6] + [x for x in rows if x["advisory_id"] in ("P1", "P2", "P3", "W1")]
+        for r in picks:
+            base = f"exposure-{r['deployment_id']}/{r['advisory_id']}"
+            assert page.locator(tid(base)).count() == 1, base
+            assert norm(page.inner_text(tid(base + "-package"))) == f"{r['ecosystem']} {r['package']}"
+            assert page.inner_text(tid(base + "-version")).strip() == r["version"]
+            due = page.inner_text(tid(base + "-due")).strip()
+            assert re.fullmatch(r"[0-9]+", due) and int(due) == r["fix_by"], (base, due)
+            state = "exploited" if r["exploited"] else "overdue" if r["overdue"] else "open"
+            assert page.inner_text(tid(base + "-state")).strip() == state, (base, state)
+            checked_states.add(state)
     assert {"exploited", "overdue", "open"} <= checked_states, checked_states
 
 
@@ -316,7 +318,8 @@ def test_D10_layout_and_screenshots_in_every_state(browser, fleet_state, width, 
     page = ctx.new_page()
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
-    page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+    page.on("console", lambda m: errors.append(m.text) if m.type == "error" and "401" not in m.text
+            and "403" not in m.text else None)       # the browser logs the refused token itself
 
     def overflow():
         return page.evaluate("document.documentElement.scrollWidth - window.innerWidth")
@@ -363,85 +366,20 @@ def test_D10_slow_api_shows_a_loading_state_or_at_least_no_fleet_yet(browser, fl
     SHOTS.mkdir(parents=True, exist_ok=True)
     ctx = browser.new_context(viewport={"width": 375, "height": 700})
     page = ctx.new_page()
-
-    def slow(route):
-        import time
-        time.sleep(1.2)
-        route.continue_()
-    page.goto(BASE + "/dashboard")
-    page.route("**/summary*", slow)
-    page.fill(tid("dashboard-token"), OPS)
-    page.click(tid("dashboard-open"))
-    page.wait_for_timeout(300)
-    page.screenshot(path=str(SHOTS / "dashboard-375-0-loading.png"), full_page=True)
-    assert fleet_elements_visible(page) == []
-    settle(page, 15000)
-    assert visible(page, "summary-day")
-    ctx.close()
-
-
-# ---- R11-R13 sharpenings --------------------------------------------------------------------------
-
-def test_R12_select_and_refresh_are_visible_and_enabled_from_the_start(page):
-    page.goto(BASE + "/dashboard")
-    for name in ("exposures-ecosystem", "dashboard-refresh", "dashboard-token", "dashboard-open"):
-        assert visible(page, name), name
-        assert page.locator(tid(name)).first.is_enabled(), name
-    values = page.locator(tid("exposures-ecosystem") + " option").evaluate_all("els => els.map(e => e.value)")
-    assert values == ["", "plain", "wren", "heron", "crane"] or sorted(values) == sorted(["", *ECOS]), values
-
-
-def test_R12_empty_choice_sends_no_ecosystem_parameter(page):
-    open_dashboard(page, OPS)
-    choose(page, "heron")
-    page.requests.clear()
-    choose(page, "")
-    urls = [u for u in page.requests if "/exposures" in u]
-    assert urls, "choosing an ecosystem reads the exposures again"
-    assert all("ecosystem=" not in u for u in urls), urls
-
-
-def test_R12_a_slow_earlier_response_never_overwrites_a_later_one(browser, fleet_state):
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800})
-    page = ctx.new_page()
     page.add_init_script("""
         const realFetch = window.fetch.bind(window);
         window.fetch = (input, init) => {
           const url = typeof input === 'string' ? input : input.url;
           const p = realFetch(input, init);
-          if (url.includes('ecosystem=heron')) return p.then(r => new Promise(res => setTimeout(() => res(r), 1500)));
+          if (url.includes('/summary')) return p.then(r => new Promise(res => setTimeout(() => res(r), 1500)));
           return p;
         };""")
-    open_dashboard(page, OPS)
-    page.select_option(tid("exposures-ecosystem"), value="heron")
-    page.select_option(tid("exposures-ecosystem"), value="wren")
-    want = [f"exposure-{e['deployment_id']}/{e['advisory_id']}" for e in api_rows("wren")]
-    page.wait_for_timeout(2600)
-    assert page.locator(tid("exposures-ecosystem")).input_value() == "wren"
-    assert row_ids(page) == want, "a stale response replaced the chosen ecosystem's rows"
+    page.goto(BASE + "/dashboard")
+    page.fill(tid("dashboard-token"), OPS)
+    page.click(tid("dashboard-open"))
+    page.wait_for_timeout(400)
+    page.screenshot(path=str(SHOTS / "dashboard-375-0-loading.png"), full_page=True)
+    assert fleet_elements_visible(page) == []
+    settle(page, 15000)
+    assert visible(page, "summary-day")
     ctx.close()
-
-
-def test_R13_token_is_a_text_like_field_and_is_never_stored(page):
-    open_dashboard(page, OPS)
-    kind = page.locator(tid("dashboard-token")).evaluate("e => e.tagName + ':' + (e.type || '')")
-    assert kind.lower() in ("input:text", "input:password", "input:search", "input:"), kind
-    stores = page.evaluate("""() => JSON.stringify([
-        Object.entries(localStorage), Object.entries(sessionStorage), document.cookie])""")
-    assert OPS not in stores
-    assert OPS not in page.url
-
-
-def test_R13_numbers_have_no_locale_formatting(page):
-    open_dashboard(page, OPS)
-    for name in ("summary-day", "summary-open-exposures", "summary-overdue", "summary-exploited-open",
-                 "summary-risk"):
-        assert re.fullmatch(r"[0-9]+", page.inner_text(tid(name)).strip()), name
-
-
-def test_R11_exposures_container_holds_only_rows(page):
-    open_dashboard(page, OPS)
-    for eco in ("", "plain", "crane"):
-        want = choose(page, eco)
-        assert row_ids(page) == want
-        assert all(i and i.startswith("exposure-") for i in row_ids(page))

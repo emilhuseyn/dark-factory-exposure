@@ -315,7 +315,7 @@ def test_V10_ranges_and_release_keep_published_text(fresh, eco):
     r = fresh.release("vp", b, 4, ecosystem=eco).expect(201)
     assert r["release"]["version"] == b
     ranges = [rng(chain[1], chain[-2]), rng(None, a)]
-    j = fresh.adv("A1", eco, "vp", ranges).expect(201)["advisory"]
+    j = fresh.adv("A1", eco, "vp", ranges, day=4).expect(201)["advisory"]
     assert j["ranges"] == ranges
     assert fresh.get_advisory("A1").expect(200)["advisory"]["ranges"] == ranges
 
@@ -326,7 +326,7 @@ def test_V9_range_boundaries_use_same_version_not_text(fresh, eco):
     for a, b in vers.SAME[eco]:
         fresh.reset().expect(204)
         chain = vers.CHAINS[eco]
-        lo, hi = chain[1], chain[-1]
+        lo, hi = chain[0], chain[-1]
         for v in (a, lo, hi):
             fresh.release("vp", v, 0, ecosystem=eco).expect(201)
         fresh.adv("R1", eco, "vp", [rng(b, hi)]).expect(201)         # [b, hi)
