@@ -57,6 +57,18 @@ Evidence key: `T:<check>` = tester black-box check in `stage-1/tests/`, `H` = ha
 | 45 | Planner beats §14 starting policy on loss (score > 0 on every sampled quarter, never worse) while obeying 3 and 4 | 14, 11 | B | Q (seeds ≥ 5 incl. largest) | open |
 | 46 | Starting-policy build available (env switch) to measure `start_loss` locally; default build uses the better planner | 14 | B | Q | open |
 | 47 | Folder `stage-1/` self-contained, no `.git` inside, LF endings | job | B | H, R | open |
+| 48 | State errors (unknown team in /tokens body, token_taken, unknown_release, already_*, already_planned) come after stale_time; path 404 before body 422 and before stale; 403 before path 404; missing/invalid Idempotency-Key is 422 at the body step | 4 | B | T:check-order | open |
+| 49 | Keys per caller: feed and scanner may use the same key independently; a /tokens replay after success returns the first 200 (not token_taken); replays never raise the highest day | 12 | B | T:idempotency | open |
+| 50 | A refusal at a higher day does not raise the highest day; a plan at day 7 when highest is 3 is accepted and raises it to 7 (summary day/overdue follow) | 3 | B | T:stale-time | open |
+| 51 | Range keys `introduced` and `fixed` both required (null explicit); introduced == fixed → 422; both null valid; 0 or 11 ranges → 422 | 3, 7 | B | T:range-validation | open |
+| 52 | Grammar traps rejected: trailing newline, non-ASCII digits, leading zeros, 10-digit component, 2 components, prefix `v`, non-string; ids/names 64 ok, 65 → 422 | 3 | B | T:version-grammar, T:names | open |
+| 53 | Reset: tokens unique across teams/feed/scanner/ops; ids obey §3 regex; deployment ids unique; unknown fields rejected in nested objects; empty lists valid; bool criticality 422; reset durable and clears token history, keys, plans | 4 | B | T:reset-validation, T:kill-restart | open |
+| 54 | `GET /_test/export` answers within 1 s at full volume (incl. recorded responses); import replaces (not merges), is durable, digest over canonical parsed content | 2, 13 | B | T:export-import, T:load-max-volume | open |
+| 55 | 50 in flight under one lock: per-request service time ≈ ≤ 15 ms incl. fsync (group commit / batching), plans at max volume included | 2 | B | T:concurrency, T:load-max-volume | open |
+| 56 | Rule 4 as audited: if taken < slots, no in-window (deployment, package) without an upgrade has any released newer version outside the ranges of an open exposure's advisory | 1.4 | B | T:plan-rule4-fill, Q | open |
+| 57 | Planner chooses targets by resulting weight over ALL advisories of the package (an upgrade may open a new exposure to another advisory) | 11, 14 | B | Q, T:plan-target-choice | open |
+| 58 | "30 packages per deployment" is a volume bound, not validation; scans atomic (any unknown_release/duplicate → nothing changes) | 2, 8 | B | T:scans | open |
+| 59 | Journal records checksummed; torn tail record tolerated on replay; reset/import/token/plan/recorded refusals all journalled | 2 | B | R, T:kill-restart | open |
 
 ## Decisions (band, from the spec text)
 
@@ -68,6 +80,7 @@ Evidence key: `T:<check>` = tester black-box check in `stage-1/tests/`, `H` = ha
 - D6 Import authenticity: the export carries an integrity digest over its content; any document whose digest/format does not check → `422`.
 - D7 Unknown routes → `404 not_found`; wrong method on a known route → `404` or `405` with the error envelope (not graded by spec).
 - D8 Upgrades in leftover slots that close no exposure are allowed by rule 3 and may be used proactively.
+- D9 `GET /exposures?deployment_id=<unknown>&limit=0` → 404 (ids before query validation). Non-object bodies, NaN/Infinity → 422. (From the reviewer's challenge; the reviewer confirmed D1–D8.)
 
 ## Bad results caught
 
