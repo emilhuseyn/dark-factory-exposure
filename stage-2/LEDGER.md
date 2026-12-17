@@ -70,3 +70,21 @@ Seats: B builder, T tester, R reviewer. Evidence: `T:` tester check in `stage-2/
 ## Bad results caught
 
 - Lead error in ledger V4 (said numeric < alnum, the spec says a numeric identifier is newer than an alphanumeric one): caught by the tester before any code was written, fixed in the ledger.
+
+## Reviewer sharpenings (binding, added after the ledger challenge)
+
+- R2 (V3) An all-digit wren pre-release identifier with a leading zero or more than 9 digits → 422. Build identifiers have no such limit (`1.0.0+007` is valid). Empty identifiers (`1.0.0-`, `1.0.0-a..b`, `1.0.0+`) → 422. A lone `-` is a valid alphanumeric identifier. Versions are ASCII only and at most 64 characters.
+- R3 (V5/V6) A heron release has 1–5 numbers; six → 422. A suffix without a number, two suffixes, or uppercase (`RC1`) → 422. Order: `2.0.dev0` < `2.0a0` < `2.0b0` < `2.0rc0` < `2.0` < `2.0.post0` < `2.0.1`. `0!2.0` = `2.0` = `2.0.0`.
+- R4 (V7/V8) A crane epoch is a number, so `01:1.2` → 422. Digit runs elsewhere may have leading zeros (`1.02` = `1.2`). A 10-digit run → 422. A revision may start with a non-digit (`1.0-a`). `1.0-` and `-1` → 422. Order: `1.2~rc1` < `1.2` < `1.2a` < `1.2.1` < `1.2+x`. `1.2` = `1.2-0` = `0:1.2`. Letters compare as strings (`B` < `a`).
+- R5 (V9) A duplicate release in another spelling → `already_released`. `unknown_release` in scans and yanks accepts any spelling of a released version. A deployment running heron `2.0.0` while `2.0` is released is not a candidate for an upgrade to `2.0`.
+- R6 (V12) A rescan with a new spelling shows the new text in the deployment and its exposures, with `opened_day` and `fix_by` unchanged. An exposure's `version` follows a rescan to another version inside the range.
+- R7 (E6) The ecosystem filter is applied before paging (`has_more` and `after` refer to the filtered list). `?ecosystem=` (empty) → 422. Unknown query parameters are still ignored.
+- R8 (P1/P3) The slot group key is (ecosystem, package, same version), not the text. Once the slots are used up, free riders joining an existing group remain allowed. Rule 4 binds only while slots remain. A plain upgrade always costs one slot.
+- R9 (Y1) A yank answers 200 with `{"yank": {...}}`. Unknown fields → 422. `unknown_release` and `already_yanked` come after stale_time. A different spelling of an already yanked version → `already_yanked`.
+- R10 (F1) A freeze with `from` < day, `until` < from, a non-integer or a boolean → 422. `from` == day and `until` == from are valid. A team that is not the owner → 404, never 403. Feed and scanner → 403. Recorded 404/409 refusals replay. Frozen deployments are exempt from rule 4.
+- R11 (D7/D4) The `exposures` container holds only row elements: no header row, empty-state text, "more" note or spinner inside it. `dashboard-error` is absent or hidden before the first open and after a success, shown after any failure (401/403/404/500/network), and cleared by a later success.
+- R12 (D3/D6) `exposures-ecosystem` and `dashboard-refresh` are visible and enabled from the start. The option values are exactly "", plain, wren, heron, crane. "" means no ecosystem parameter is sent (an empty parameter → 422 per R7). `-package` is exactly "<ecosystem> <package>", also for plain. `-due` is digits only. Rows keep the response order. A slow earlier response never overwrites a later one.
+- R13 (D9) A failed open after a successful one removes the old fleet from view. The token input is a text-like field and the token is never stored. Nothing loads from another host (fonts, CDN). `GET /dashboard` needs no Authorization. Integers render with no locale formatting.
+- R14 (X2) A stage-1 export (stage-1 format, salt and digest) stays accepted next to the stage-2 format. A tampered stage-1 document → 422. Every recorded stage-1 response, refusals included, replays byte for byte. New requests after the import are answered in stage-2 shape.
+- R15 (P4) Plans stay under 1 s at full volume with all four ecosystems, yanks and freezes. A dashboard filter that matches few exposures stays fast (no full scan per request).
+- R16 (build hint) Differentially fuzz the version parser and comparator against `world_2.order` as a dev check only. The service never imports it.
