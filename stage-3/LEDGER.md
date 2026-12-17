@@ -68,3 +68,4 @@ staggered), `R` review / code reading.
 - S3-11 (G3) The dashboard is unchanged and does not show `via`. The stage-2 suite and the dashboard testids must still pass.
 - S3-12 (PL5) Quarter checks: at least 5 seeds per profile plus one largest(P) per profile. A missed rule-4 repair zeroes a quarter.
 - C-D9 (PL6) "Add such a set with the fewest upgrades" leaves ties open. PLANNER=start breaks a tie by the lexicographic order of the set's sorted (ecosystem, package, version-key) triples. Our measured zero may therefore differ slightly from the judges'.
+- Tester measured on cf19a03 (Docker, 2 CPU / 3 GiB), heavy history of 100 deployments rescanned daily for 180 days: import 10.8 s (limit 10 s) is a defect. Export 0.333 s for 37.4 MB, slots=1000 0.112 s, restart 8.35 s. Fix: the delta-scan revision (a scan event stores only what changed). Target: heavy import <= 5 s in Docker.
