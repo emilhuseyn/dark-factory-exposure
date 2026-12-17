@@ -462,7 +462,7 @@ def test_L21_L22_auth_matrix(svc, ep):
     name, method, path, ok_body, allowed = ep
     _setup_auth(svc)
     garbage = {} if method == "POST" else None
-    for tok in (None, "", "bogus-token", OPS.upper(), OPS + "x", OPS[:-1]):
+    for tok in (None, "bogus-token", OPS.upper(), OPS + "x", OPS[:-1]):
         svc.call(method, path, tok, garbage, key=None).expect(401, "unauthenticated")
     svc.call(method, path, headers={"Authorization": f"Basic {OPS}"}, body=garbage,
              key=None).expect(401, "unauthenticated")

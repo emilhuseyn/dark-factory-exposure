@@ -166,8 +166,9 @@ class Svc:
     def plan(self, day, slots, token=OPS, key=AUTO, **extra) -> R:
         return self.call("POST", "/plans", token, {"day": day, "slots": slots, **extra}, key=key)
 
-    def tokens(self, day, token=OPS, key=AUTO, **fields) -> R:
-        return self.call("POST", "/tokens", token, {"day": day, **fields}, key=key)
+    def tokens(self, day, caller=OPS, key=AUTO, **fields) -> R:
+        """`token` in fields is the NEW token; `caller` is who asks (ops)."""
+        return self.call("POST", "/tokens", caller, {"day": day, **fields}, key=key)
 
     def exposures(self, token=OPS, **params) -> R:
         return self.call("GET", "/exposures", token, params=params or None)

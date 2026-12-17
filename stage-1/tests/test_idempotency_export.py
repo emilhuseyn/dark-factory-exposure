@@ -417,4 +417,4 @@ def test_L43_import_is_a_full_replacement(svc):
     svc.import_(doc).expect(204)
     svc.get_advisory("ZZ").expect(404)
     assert svc.highest_day() == 9
-    svc.scan("d3", {"extra-after-export": "1.0.0"}, 9).expect(409, "unknown_release")
+    svc.scan("d3", {"extra-after-export": "1.0.0"}, 9, token="scan-rotated").expect(409, "unknown_release")
