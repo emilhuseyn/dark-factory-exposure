@@ -156,6 +156,12 @@ def test_X2_stage1_export_imports_replays_and_quarter_continues(stage1):
     dep0 = next(iter(world.deployments))
     s.call("GET", f"/deployments/{dep0}", world.ops, params={"as_of": top - 1}).expect(422, "validation_failed")
     s.call("GET", f"/deployments/{dep0}", world.ops, params={"as_of": top}).expect(200)
+    # stage 4 (F-D8): the same floor for `known` and for late scans
+    s.call("GET", "/summary", world.ops, params={"as_of": top, "known": top}).expect(200)
+    s.call("GET", "/summary", world.ops, params={"as_of": top - 1, "known": top}).expect(422)
+    cur = s.deployment(dep0, world.ops).expect(200)["deployment"]
+    items = [(x["ecosystem"], x["package"], x["version"]) for x in cur["packages"]]
+    s.scan_items(dep0, items, top - 1, token=world.scanner).expect(409, "stale_time")
     s.close()
     # new reads show plain
     s = Svc(BASE)

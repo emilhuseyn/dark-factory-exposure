@@ -31,7 +31,7 @@ def test_L48_state_errors_come_after_stale_time(seeded):
     seeded.release("zz", "1.0.0", 10).expect(201)
     seeded.tokens(5, team_id="nope", token="nt").expect(409, "stale_time")      # not 404
     seeded.tokens(5, team_id="t1", token=OPS).expect(409, "stale_time")         # not token_taken
-    seeded.scan("d1", {"ghost": "1.0.0"}, 5).expect(409, "stale_time")
+    seeded.scan("d1", {"ghost": "1.0.0"}, 5).expect(409, "unknown_release")   # stage 4: late scans reach the state checks
 
 
 def test_L48_missing_key_is_422_with_valid_or_invalid_body(seeded):

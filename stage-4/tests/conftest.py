@@ -18,6 +18,7 @@ import pytest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 from helpers import Svc  # noqa: E402
+import helpers4  # noqa: E402,F401  (adds the stage-4 methods to Svc)
 
 
 @pytest.fixture

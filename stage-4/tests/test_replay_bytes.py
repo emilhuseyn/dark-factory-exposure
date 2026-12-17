@@ -87,6 +87,39 @@ def build(url):
     for path, token, body, key in refusals:
         status = go(path, token, body, key)
         assert status in (404, 409), (path, key, status)
+    # ---- stage 4: amendments, withdrawals, late flags, acceptances, late scans -------------------------
+    ok4 = [
+        ("/advisories", FEED, {"day": 8, "advisory_id": "A3", "package": "plainlib", "severity": 30, "likelihood": 5,
+                               "ranges": [{"fixed": "1.2.0", "introduced": None}]}, "k-adv-3"),
+        ("/advisories/A1/amendments", FEED, {"severity": 85, "ranges": [{"fixed": "1.1.0", "introduced": "1.0.0"}],
+                                             "day": 8}, "k-amend-1"),
+        ("/advisories/A2/withdrawal", FEED, {"day": 9}, "k-wd-1"),
+        ("/advisories/A3/exploited", FEED, {"since": 8, "day": 10}, "k-late-flag"),
+        ("/acceptances", "t1-new", {"until": 30, "advisory_id": "A1", "deployment_id": "d1", "day": 10}, "k-acc-1"),
+        ("/acceptances", OPS, {"day": 10, "deployment_id": "d2", "advisory_id": "A3", "until": 25}, "k-acc-2"),
+        ("/deployments/d2/scans", "scan-new", {"packages": [{"version": "1.0.0", "package": "plainlib"}], "day": 6},
+         "k-late-scan"),
+        ("/advisories", FEED, {"day": 10, "advisory_id": "A4", "package": "plainlib", "severity": 10, "likelihood": 5,
+                               "ranges": [{"fixed": None, "introduced": "1.2.0"}]}, "k-adv-4"),
+        ("/releases", FEED, {"version": "9.0.0", "package": "plainlib", "day": 20}, "k-rel-late"),
+    ]
+    for path, token, body, key in ok4:
+        status = go(path, token, body, key)
+        assert status in (200, 201), (path, key, status, reqs[-1][5][:200])
+    refusals4 = [
+        ("/advisories/A2/amendments", FEED, {"day": 21, "severity": 1}, "k-ref-withdrawn-amend"),
+        ("/advisories/A2/withdrawal", FEED, {"day": 21}, "k-ref-withdrawn-again"),
+        ("/advisories/A2/exploited", FEED, {"day": 21}, "k-ref-withdrawn-flag"),
+        ("/advisories/A3/exploited", FEED, {"day": 21, "since": 9}, "k-ref-flagged"),
+        ("/advisories/A4/exploited", FEED, {"day": 21, "since": 5}, "k-ref-before-publication"),
+        ("/acceptances", OPS, {"day": 21, "deployment_id": "d1", "advisory_id": "A2", "until": 30}, "k-ref-not-exposed"),
+        ("/acceptances", OPS, {"day": 21, "deployment_id": "nope", "advisory_id": "A1", "until": 30}, "k-ref-acc-404"),
+        ("/deployments/d1/scans", "scan-new", {"day": 3, "packages": []}, "k-ref-late-stale"),
+        ("/advisories/A1/amendments", FEED, {"day": 5, "severity": 1}, "k-ref-amend-stale"),
+    ]
+    for path, token, body, key in refusals4:
+        status = go(path, token, body, key)
+        assert status in (404, 409), (path, key, status)
     return reqs
 
 
@@ -105,7 +138,7 @@ def test_replay_is_byte_for_byte_live_after_restart_after_import_and_after_both(
     try:
         box.wait()
         reqs = build(box.url)
-        assert len(reqs) == 28
+        assert len(reqs) == 46
         check(box.url, reqs, "live")
         doc1 = httpx.get(box.url + "/_test/export", timeout=30).content
         box.kill9()

@@ -181,6 +181,13 @@ def test_X5_as_of_below_the_documents_highest_day_is_422(stage2):
         s.call("GET", f"/deployments/{dep}", world.ops, params={"as_of": day}).expect(422, "validation_failed")
     d = s.call("GET", f"/deployments/{dep}", world.ops, params={"as_of": top}).expect(200)["deployment"]
     assert d == s.deployment(dep, world.ops).expect(200)["deployment"]
+    # stage 4 (F-D8): the same floor for `known` and for late scans
+    for path in ("/exposures", "/summary"):
+        s.call("GET", path, world.ops, params={"as_of": top, "known": top}).expect(200)
+        s.call("GET", path, world.ops, params={"as_of": top - 1, "known": top}).expect(422)
+    items = [(x["ecosystem"], x["package"], x["version"]) for x in d["packages"]]
+    s.scan_items(dep, items, top - 1, token=world.scanner).expect(409, "stale_time")
+    s.scan_items(dep, items, top, token=world.scanner).expect(200)
     # the highest day, plans and tokens survived; new history begins after the document
     s.plan(top, 3, token=world.ops).expect(409, "already_planned")
     s.release("x5-later", "1.0.0", top + 1, token=world.feed).expect(201)

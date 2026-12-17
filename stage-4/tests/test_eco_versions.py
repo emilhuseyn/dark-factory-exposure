@@ -113,7 +113,8 @@ def test_E3_every_record_carries_ecosystem(fresh):
     a = fresh.adv("A1", "heron", "libz", [rng("1.0", "2.0")], 75, 120, 3).expect(201)
     assert a == {"advisory": {"advisory_id": "A1", "ecosystem": "heron", "package": "libz",
                               "ranges": [rng("1.0", "2.0")], "severity": 75, "likelihood": 120,
-                              "published_day": 3, "exploited_day": None}}
+                              "published_day": 3, "exploited_day": None, "amended_day": None,
+                              "withdrawn_day": None}}
     fresh.get_advisory("A1").expect(200)
     j = fresh.exploit("A1", 4).expect(200)["advisory"]
     assert j["ecosystem"] == "heron" and j["exploited_day"] == 4
@@ -122,7 +123,7 @@ def test_E3_every_record_carries_ecosystem(fresh):
     ex = fresh.exposures().expect(200)["exposures"]
     assert ex == [{"deployment_id": "d2", "advisory_id": "A1", "ecosystem": "heron", "package": "libz",
                    "version": "1.0", "opened_day": 5, "fix_by": 35, "exploited": True, "overdue": False,
-                   "via": ["libz"]}]
+                   "via": ["libz"], "accepted_until": None}]
     plan = fresh.plan(5, 5).expect(201)["plan"]
     assert plan["upgrades"] == [{"deployment_id": "d2", "ecosystem": "heron", "package": "libz",
                                  "version": "2.0"}]

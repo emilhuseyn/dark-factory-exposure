@@ -27,11 +27,11 @@ WORLD_DIRS = [os.environ.get("EXPOSURE_WORLD_DIR", ""),
 
 def load_world():
     for c in WORLD_DIRS:
-        if c and (pathlib.Path(c) / "world_3.py").is_file():
+        if c and (pathlib.Path(c) / "world_4.py").is_file():
             sys.path.insert(0, c)
-            import world_3
-            return world_3
-    raise SystemExit("world_3.py not found: set EXPOSURE_WORLD_DIR")
+            import world_4
+            return world_4
+    raise SystemExit("world_4.py not found: set EXPOSURE_WORLD_DIR")
 
 
 def sh(*args, check=True, timeout=1800):
@@ -48,7 +48,7 @@ def pct(values, q):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--profiles", nargs="*", default=["standard", "shared", "staggered"])
+    ap.add_argument("--profiles", nargs="*", default=["standard", "shared", "staggered", "interrupted"])
     ap.add_argument("--seed", type=int, default=2)
     ap.add_argument("--image")
     ap.add_argument("--planner", default="best")
@@ -57,7 +57,7 @@ def main():
                     help="every deployment open every day, none frozen, for the whole quarter (the worst case for rule 4)")
     ap.add_argument("--big-plans", type=int, default=4, help="consecutive plans with slots=1000 at the end")
     a = ap.parse_args()
-    w3 = load_world()
+    w4 = load_world()
     image = a.image or f"exposure-latency:{uuid.uuid4().hex[:6]}"
     if not a.image:
         print(f"building {STAGE} ...", flush=True)
@@ -78,7 +78,7 @@ def main():
                     time.sleep(0.2)
             calls = []
 
-            class Timed(w3.Http):
+            class Timed(w4.Http):
                 def _timed(self, method, path, **kwargs):
                     t0 = time.monotonic()
                     try:
@@ -87,7 +87,7 @@ def main():
                         calls.append((method, path, time.monotonic() - t0))
 
             http = Timed(url)
-            quarter = w3.make_quarter(a.seed, profile=profile, **w3.largest(profile))
+            quarter = w4.make_quarter(a.seed, profile=profile, **w4.largest(profile))
             if a.all_windows:
                 for d in quarter["reset"]["deployments"]:
                     d["windows"] = list(range(7))
@@ -99,11 +99,11 @@ def main():
                         if len(ch) > 1:
                             kept.append(ch)
                     events["changes"] = kept
-            world = w3.World(quarter, http, 3)
+            world = w4.World(quarter, http, 4)
             err = None
             try:
                 world.play()
-                w3.audit(world)
+                w4.audit(world)
             except Exception as e:  # noqa: BLE001
                 err = f"{type(e).__name__}: {e}"[:300]
             plans = [d for m, p, d in calls if p == "/plans"]

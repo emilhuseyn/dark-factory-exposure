@@ -146,7 +146,7 @@ def test_L26_advisory_response_record(fresh):
     r = fresh.advisory("A1", "libz", ranges, 75, 120, 3).expect(201)
     assert r == {"advisory": {"advisory_id": "A1", "ecosystem": "plain", "package": "libz", "ranges": ranges,
                               "severity": 75, "likelihood": 120, "published_day": 3,
-                              "exploited_day": None}}
+                              "exploited_day": None, "amended_day": None, "withdrawn_day": None}}
     g = fresh.get_advisory("A1").expect(200)
     assert g == r
 
@@ -279,7 +279,7 @@ def test_L11_stale_time_and_equal_day(fresh):
     fresh.release("p", "1.0.0", 10).expect(201)
     fresh.release("p", "1.1.0", 10).expect(201)                   # equal day is fine
     fresh.release("p", "1.2.0", 9).expect(409, "stale_time")
-    fresh.scan("d1", {"p": "1.2.0"}, 0).expect(409, "stale_time")
+    fresh.scan("d1", {"p": "1.2.0"}, 0).expect(409, "unknown_release")      # stage 4: 10 days late is a late scan
     fresh.release("p", "1.2.0", 11).expect(201)                   # the refused one was not applied
     assert fresh.highest_day() == 11
 
@@ -321,7 +321,7 @@ def test_L11_every_changing_endpoint_takes_part(seeded):
     seeded.change("d1", 19, criticality=1).expect(409, "stale_time")
     seeded.tokens(19, role="feed", token="newfeed").expect(409, "stale_time")
     seeded.plan(19, 1).expect(409, "stale_time")
-    seeded.scan("d1", {}, 19).expect(409, "stale_time")
+    seeded.scan("d1", {}, 4).expect(409, "stale_time")                 # 16 days behind: too late for a scan
     # nothing of the above happened
     seeded.get_advisory("AX").expect(404)
     assert seeded.get_advisory("A1").expect(200)["advisory"]["exploited_day"] is None
@@ -546,7 +546,8 @@ def test_L35_exposure_record_exact_fields(seeded):
     j = seeded.exposures().expect(200)
     assert j == {"exposures": [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
                                 "version": "1.0.0", "opened_day": 4, "fix_by": 34,
-                                "exploited": False, "overdue": False, "via": ["libz"]}], "has_more": False}
+                                "exploited": False, "overdue": False, "via": ["libz"],
+                                "accepted_until": None}], "has_more": False}
 
 
 # ---- L32 changes ---------------------------------------------------------------------------

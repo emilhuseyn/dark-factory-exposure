@@ -98,7 +98,7 @@ def main():
     ap.add_argument("--start-url")
     ap.add_argument("--image")
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--stage", type=int, default=3)
+    ap.add_argument("--stage", type=int, default=4)
     ap.add_argument("--profiles", nargs="*", default=["standard"],
                     help="stage 3: standard shared staggered")
     a = ap.parse_args()

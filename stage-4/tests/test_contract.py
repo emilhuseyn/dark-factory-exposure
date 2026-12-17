@@ -299,7 +299,7 @@ def test_L19_stale_time_before_state_errors(seeded):
     """§4 order: stale_time comes before the state the request needs."""
     seeded.release("zz", "1.0.0", 10).expect(201)
     seeded.release("libz", "1.0.0", 5).expect(409, "stale_time")          # not already_released
-    seeded.scan("d1", {"nope": "9.9.9"}, 5).expect(409, "stale_time")      # not unknown_release
+    seeded.scan("d1", {"nope": "9.9.9"}, 5).expect(409, "unknown_release")  # stage 4: a scan may be up to 14 days late
     seeded.advisory("A1", "libz", [rng(None, None)], 1, 1, 5).expect(409, "stale_time")
     seeded.exploit("A1", 10).expect(200)
     seeded.exploit("A1", 5).expect(409, "stale_time")                      # not already_exploited
