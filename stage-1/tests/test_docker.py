@@ -322,18 +322,18 @@ def test_L9_L10_start_time_and_state_at_full_volume(image):
         s.reset(body).expect(204)
         names = [f"lib{i + 1:03}" for i in range(PKGS)]
         versions = [f"1.{k}.0" for k in range(VERS)]
-        for res in parallel(lambda c, nv: Svc.release(c, nv[0], nv[1], 0), [(n, v) for n in names for v in versions]):
+        for res in parallel(lambda c, nv: Svc.release(c, nv[0], nv[1], 0), [(n, v) for n in names for v in versions], base=b.url):
             assert res.status == 201
         advs = []
         for i in range(ADVS):
             a = r.randrange(VERS - 1)
             advs.append((f"ADV-{i + 1:04}", r.choice(names), [rng(f"1.{a}.0", f"1.{r.randrange(a + 1, VERS)}.0")],
                          r.randint(0, 100), r.randint(0, 1000)))
-        for res in parallel(lambda c, x: c.advisory(x[0], x[1], x[2], x[3], x[4], 0), advs):
+        for res in parallel(lambda c, x: c.advisory(x[0], x[1], x[2], x[3], x[4], 0), advs, base=b.url):
             assert res.status == 201
         scans = [(d["deployment_id"], {p: r.choice(versions) for p in r.sample(names, PERDEP)})
                  for d in body["deployments"]]
-        for res in parallel(lambda c, x: c.scan(x[0], x[1], 0), scans):
+        for res in parallel(lambda c, x: c.scan(x[0], x[1], 0), scans, base=b.url):
             assert res.status == 200
         for day in range(1, 6):
             s.plan(day, 1000).expect(201)

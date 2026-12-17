@@ -26,8 +26,8 @@ def build_fleet(r):
             "ops_token": OPS}
 
 
-def parallel(fn, items, workers=16):
-    clients = [Svc(timeout=30) for _ in range(workers)]
+def parallel(fn, items, workers=16, base=None):
+    clients = [Svc(base, timeout=30) if base else Svc(timeout=30) for _ in range(workers)]
     local = threading.local()
     counter = [0]
     lock = threading.Lock()
