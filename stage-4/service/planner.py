@@ -27,6 +27,7 @@ Two policies:
 from __future__ import annotations
 
 import heapq
+import math
 
 from . import rules
 from .versions import key
@@ -35,6 +36,18 @@ HORIZON = 7
 # (days to the deployment's next window) ** 0.25, in thousandths, for 1 to 7 days
 WAIT_FACTOR = (1000, 1189, 1316, 1414, 1495, 1565, 1627)
 SET_SEARCH_NODES = 40          # sets tried per (deployment, package, target) when valuing
+# An advisory not flagged yet may be exploited already (a flag can come late) or soon. The
+# planner's estimate: exploitation, when it comes (with the advisory's likelihood, per mille),
+# begins on average EXPLOIT_DAYS after publication, and a share LATE_FLAGS of flags arrive up
+# to LATE_FLAG_DAYS days after it began.
+EXPLOIT_DAYS = 10
+LATE_FLAGS = 0.35
+LATE_FLAG_DAYS = 7
+# A team may fail to carry out upgrades, sometimes all of them for days. A team none of whose
+# upgrades planned on the last FAILING_DAYS days shows in a later scan (at least two of them)
+# is likely to fail today's too: sets for its deployments are worth FAILING_SHARE as much.
+FAILING_DAYS = 2
+FAILING_SHARE = 0.25
 
 
 def plan(state, day: int, slots: int, mode: str) -> list[dict]:
@@ -84,6 +97,7 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         self.moved_needs: dict[str, dict] = {dep.deployment_id: {} for dep in self.deps}
         self.groups: dict[tuple, int] = {}      # (package, version) of shared upgrades -> count
         self.plain = 0
+        self.shape = 0          # grows whenever a slot is taken (a plain upgrade, a new group)
         self.grouped: dict[tuple, set] = {}     # package -> versions the plan's groups move to
         self._newer: dict[tuple, list] = {}     # (deployment, package) -> newer versions
         self._no_set: set = set()               # searches that found nothing, slots aside
@@ -146,10 +160,13 @@ class Plan:  # pylint: disable=too-many-instance-attributes
             for d, wanted in self.state.needs(p, v):
                 self.moved_needs[deployment_id].setdefault(d, []).append((p, wanted))
             if shares(p):
+                if (p, v) not in self.groups:
+                    self.shape += 1
                 self.groups[(p, v)] = self.groups.get((p, v), 0) + 1
                 self.grouped.setdefault(p, set()).add(v)
             else:
                 self.plain += 1
+                self.shape += 1
 
     def upgrades(self) -> list[dict]:
         out = []
@@ -266,15 +283,19 @@ class Plan:  # pylint: disable=too-many-instance-attributes
 
     def ranked(self) -> list:
         """Open exposures of the deployments the plan may upgrade that some newer release
-        would close, by weight on the plan's day (highest first), then deployment, advisory."""
+        would close, by weight on the plan's day (highest first), then deployment, advisory.
+        An exposure accepted on the plan's day is left off (stage 4: rule 4 does not count
+        it)."""
         items = []
         for dep in self.deps:
             for advisory_id, e in dep.open.items():
+                if dep.accepted and dep.accepted_until(advisory_id, self.day) is not None:
+                    continue
                 adv = self.state.advisories[advisory_id]
                 if any(not rules.inside(v, adv.ranges)
                        for v in self.newer(dep.deployment_id, e.package)):
                     w = rules.weight(dep.criticality, adv.severity, adv.exploited_day, self.day,
-                                     e.fix_by)
+                                     self.state.fix_by(e))
                     items.append((-w, dep.deployment_id, advisory_id, e))
         items.sort(key=lambda item: item[:3])
         return [(deployment_id, e) for _, deployment_id, _, e in items]
@@ -301,27 +322,41 @@ class Plan:  # pylint: disable=too-many-instance-attributes
     # ---- the stage-3 starting policy ----
 
     def start_policy(self) -> None:
+        """Walk the ranked exposures adding the oldest single upgrade rule 3 allows; when a
+        walk adds none, add the first exposure's closing set of fewest upgrades, and walk
+        again. What an exposure can get depends only on the plan's upgrades of its deployment
+        and on the slots taken (`shape`), so one that got nothing is skipped until either
+        changes (`stuck`)."""
         items = self.ranked()
+        stuck: dict[tuple, tuple] = {}         # (phase, deployment, advisory) -> plan then
+
+        def now(deployment_id):
+            return len(self.moved[deployment_id]), self.shape
         while True:
             added = False
             for deployment_id, e in items:
-                if e.package in self.moved[deployment_id]:
+                if e.package in self.moved[deployment_id] or \
+                        stuck.get((1, deployment_id, e.advisory_id)) == now(deployment_id):
                     continue
                 for v in self.affordable(e.package, self.closers(deployment_id, e)):
                     if self.allows(deployment_id, {e.package: v}):    # the oldest rule 3 allows
                         self.add(deployment_id, {e.package: v})
                         added = True
                         break
+                else:
+                    stuck[(1, deployment_id, e.advisory_id)] = now(deployment_id)
             if added:
                 continue
             for deployment_id, e in items:
-                if e.package in self.moved[deployment_id]:
+                if e.package in self.moved[deployment_id] or \
+                        stuck.get((2, deployment_id, e.advisory_id)) == now(deployment_id):
                     continue
                 found = self.fewest(deployment_id, e)
                 if found:
                     self.add(deployment_id, found)
                     added = True
                     break
+                stuck[(2, deployment_id, e.advisory_id)] = now(deployment_id)
             if not added:
                 return
 
@@ -353,13 +388,69 @@ def next_window(day: int, windows) -> int:
     return 7
 
 
-def exposure_cost(criticality: int, adv, day: int, due: int | None) -> int:
-    """The weight an exposure carries over `HORIZON` days from `day` on; `due` None for an
-    exposure that would open on `day`."""
+def exploit_chances(adv, day: int) -> list:
+    """For each day of the `HORIZON` from `day` on, the chance that the advisory is exploited
+    on it, as far as the service can tell on `day` (1 once it is flagged)."""
+    if adv.exploited_day is not None:
+        return [1.0] * HORIZON
+    likely = adv.likelihood / 1000
+    if likely <= 0:
+        return [0.0] * HORIZON
+
+    def begun(t):             # the chance exploitation (if it comes) has begun by day t
+        if t <= adv.published_day:
+            return 0.0
+        return 1 - math.exp((adv.published_day - t) / EXPLOIT_DAYS)
+    hidden = sum((begun(t) - begun(t - 1)) * LATE_FLAGS * (LATE_FLAG_DAYS - (day - t))
+                 / LATE_FLAG_DAYS for t in range(day - LATE_FLAG_DAYS + 1, day + 1))
+    unflagged = (1 - likely) + likely * (1 - begun(day) + hidden)
+    return [likely * (hidden + begun(t) - begun(day)) / unflagged
+            for t in range(day, day + HORIZON)]
+
+
+def exposure_cost(criticality: int, adv, day: int, due: int | None, chances,
+                  accepted=()) -> float:
+    """The weight an exposure is expected to carry over `HORIZON` days from `day` on, with
+    the advisory's `chances` of being exploited on each, but for the days in `accepted` (it
+    weighs nothing then); `due` None for an exposure that would open on `day`."""
     if due is None:
         due = rules.fix_by(day, adv.severity)
-    return sum(rules.weight(criticality, adv.severity, adv.exploited_day, t, due)
-               for t in range(day, day + HORIZON))
+    total = 0.0
+    for i, t in enumerate(range(day, day + HORIZON)):
+        if t not in accepted:
+            total += criticality * adv.severity * (
+                1 + (rules.EXPLOITED_FACTOR - 1) * chances[i]) * (
+                rules.OVERDUE_FACTOR if t > due else 1)
+    return total
+
+
+def accepted_days(dep, advisory_id: str, day: int) -> set:
+    """The days of the coming `HORIZON` on which the exposure is accepted."""
+    if advisory_id not in dep.accepted:
+        return set()
+    return {t for t in range(day, day + HORIZON)
+            if dep.accepted_until(advisory_id, t) is not None}
+
+
+def failing_teams(state, day: int) -> set:
+    """The teams whose upgrades planned on the `FAILING_DAYS` days before `day` all failed to
+    show in a later scan of their deployment, at least two of them (see FAILING_SHARE)."""
+    counts: dict[str, list] = {}               # team -> [failed, carried out]
+    for planned in range(day - FAILING_DAYS, day):
+        plan = state.plans.get(planned)
+        for u in plan["upgrades"] if plan else ():
+            dep = state.deployments[u["deployment_id"]]
+            package = (u.get("ecosystem", "plain"), u["package"])
+            wanted = key(package[0], u["version"])
+            shown = False
+            for scan_day, _, packages in reversed(dep.scans):
+                if scan_day <= planned:
+                    break
+                if package in packages and key(package[0], packages[package]) >= wanted:
+                    shown = True
+                    break
+            counts.setdefault(dep.team_id, [0, 0])[shown] += 1
+    return {team for team, (failed, carried) in counts.items() if failed >= 2 and not carried}
 
 
 class Best:  # pylint: disable=too-many-instance-attributes
@@ -371,12 +462,20 @@ class Best:  # pylint: disable=too-many-instance-attributes
         self.by_group: dict[tuple, set] = {}         # (package, version) -> signatures with it
         self._effects: dict = {}
         self._new_cost: dict = {}
+        self._chances: dict = {}
         self._fit: dict = {}
         self.info: dict[tuple, tuple] = {}   # signature -> (number, set, plain upgrades, groups)
+        self.failing = failing_teams(self.state, p.day)
         for dep in p.deps:
             self._consider(dep)
 
     # ---- candidates ----
+
+    def chances(self, adv) -> list:
+        found = self._chances.get(adv.advisory_id)
+        if found is None:
+            found = self._chances[adv.advisory_id] = exploit_chances(adv, self.p.day)
+        return found
 
     def _effect(self, package, old, new) -> tuple:
         """(advisories open at `old` that `new` closes, advisories `new` would open)."""
@@ -398,7 +497,8 @@ class Best:  # pylint: disable=too-many-instance-attributes
             for adv in opened:
                 k = (dep.criticality, adv.advisory_id)
                 if k not in self._new_cost:
-                    self._new_cost[k] = exposure_cost(dep.criticality, adv, self.p.day, None)
+                    self._new_cost[k] = exposure_cost(dep.criticality, adv, self.p.day, None,
+                                                      self.chances(adv))
                 total -= self._new_cost[k]
         return total * wait
 
@@ -416,7 +516,11 @@ class Best:  # pylint: disable=too-many-instance-attributes
         p, deployment_id = self.p, dep.deployment_id
         run = p.running[deployment_id]
         wait = WAIT_FACTOR[next_window(p.day, dep.windows) - 1]
-        cost = {a: exposure_cost(dep.criticality, self.state.advisories[a], p.day, e.fix_by)
+        if dep.team_id in self.failing:
+            wait *= FAILING_SHARE
+        advisories = self.state.advisories
+        cost = {a: exposure_cost(dep.criticality, advisories[a], p.day, self.state.fix_by(e),
+                                 self.chances(advisories[a]), accepted_days(dep, a, p.day))
                 for a, e in dep.open.items()}
         packages = sorted({e.package for e in dep.open.values()})
         for package in packages:

@@ -24,6 +24,7 @@ from .versions import ECOSYSTEMS
 log = logging.getLogger("exposure")
 
 KEY_LIMIT = 200
+LATE_DAYS = 14       # how far before the highest accepted day a scan may be dated (stage 4)
 SLOW = 0.25          # seconds: a request slower than this is logged
 
 
@@ -74,6 +75,8 @@ ROUTES = {
     ("POST", ("yanks",)): ("post_yank", {"feed"}),
     ("POST", ("advisories",)): ("post_advisory", {"feed"}),
     ("POST", ("advisories", "{}", "exploited")): ("post_exploited", {"feed"}),
+    ("POST", ("advisories", "{}", "amendments")): ("post_amendment", {"feed"}),
+    ("POST", ("advisories", "{}", "withdrawal")): ("post_withdrawal", {"feed"}),
     ("GET", ("advisories", "{}")): ("get_advisory", {"ops"}),
     ("POST", ("deployments", "{}", "scans")): ("post_scan", {"scanner"}),
     ("GET", ("deployments", "{}")): ("get_deployment", {"ops", "team"}),
@@ -82,6 +85,7 @@ ROUTES = {
     ("GET", ("exposures",)): ("get_exposures", {"ops", "team"}),
     ("POST", ("plans",)): ("post_plan", {"ops"}),
     ("GET", ("summary",)): ("get_summary", {"ops"}),
+    ("POST", ("acceptances",)): ("post_acceptance", {"ops", "team"}),
 }
 
 
@@ -199,11 +203,12 @@ class Service:
             raise invalid(str(e)) from None
         return body, key
 
-    def change(self, caller, path, raw, headers, check, decide):
+    def change(self, caller, path, raw, headers, check, decide, late: bool = False):
         """Body → repeated key → stale_time → state → apply, journal, answer.
 
         `decide(body)` checks the state the request needs (raising `Refusal`) and returns the
-        event to apply."""
+        event to apply. A `late` request (a scan) may be dated up to `LATE_DAYS` before the
+        highest accepted day, but not before an import's floor."""
         body, key = self.body(raw, headers, check)
         digest = transfer.body_digest(canonical(body))
         recorded = self.state.keys.get(caller, {}).get(key)
@@ -217,9 +222,10 @@ class Service:
             raise Refusal(409, "idempotency_key_reuse",
                           "this key was used for a different request")
         try:
-            if body["day"] < self.state.day:
-                raise Refusal(409, "stale_time",
-                              f"day {body['day']} is before day {self.state.day}")
+            lowest = max(self.state.day - LATE_DAYS, self.state.settled) if late \
+                else self.state.day
+            if body["day"] < lowest:
+                raise Refusal(409, "stale_time", f"day {body['day']} is before day {lowest}")
             event = decide(body)
         except Refusal as r:
             status, response, event = r.status, r.body(), None
@@ -254,10 +260,16 @@ class Service:
                                                     self.journal.digest.hexdigest()))
         if path == "/_test/import" and method == "POST":
             try:
-                records, texts, older = transfer.read(transfer.parse(raw))
+                records, texts, version = transfer.read(transfer.parse(raw))
                 state = self.replay(records)
-                if older:      # the past before the import cannot be read (stage 3, Upgrades)
-                    floor = {"e": {"t": "floor", "day": state.day}, "k": None}
+                # After an older stage's document: a stage-1 or stage-2 one keeps no past, so
+                # the past before it cannot be read (stage 3, "Upgrades"); and no document
+                # older than this stage's tells what was known when, nor may a late scan
+                # reach back before it (stage 4, "Upgrades").
+                marker = "floor" if version < 3 else "settled" if version < transfer.VERSION \
+                    else None
+                if marker:
+                    floor = {"e": {"t": marker, "day": state.day}, "k": None}
                     state.apply(floor["e"])
                     texts = [*texts, canonical(floor)]
             except (v.Invalid, transfer.NotAnExport) as e:
@@ -365,19 +377,92 @@ class Service:
                     **{f: body[f] for f in fields}, "_status": 201}
         return self.change(caller, path, raw, headers, check, decide)
 
-    def post_exploited(self, caller, ids, path, raw, headers, **_):
-        advisory_id = ids[0]
-        if advisory_id not in self.state.advisories:
+    def advisory(self, advisory_id):
+        """The advisory a path names (404 before the body is read)."""
+        adv = self.state.advisories.get(advisory_id)
+        if adv is None:
             raise not_found(f"no advisory {advisory_id}")
+        return adv
+
+    @staticmethod
+    def not_withdrawn(adv) -> None:
+        if adv.withdrawn_day is not None:
+            raise Refusal(409, "withdrawn", "this advisory is withdrawn")
+
+    def post_exploited(self, caller, ids, path, raw, headers, **_):
+        adv = self.advisory(ids[0])
+
+        def check(body):
+            v.obj(body, "the body", ("day",), ("since",))
+            day = v.day(body)
+            if "since" in body:
+                v.integer(body["since"], "since", 0, day)
+
+        def decide(body):
+            self.not_withdrawn(adv)
+            if adv.exploited_day is not None:
+                raise Refusal(409, "already_exploited", "this advisory is already flagged")
+            if body.get("since", adv.published_day) < adv.published_day:
+                raise Refusal(409, "before_publication",
+                              f"since is before the advisory's publication on day "
+                              f"{adv.published_day}")
+            return {"t": "exploited", "advisory_id": adv.advisory_id,
+                    **{k: body[k] for k in ("day", "since") if k in body}}
+        return self.change(caller, path, raw, headers, check, decide)
+
+    def post_amendment(self, caller, ids, path, raw, headers, **_):
+        adv = self.advisory(ids[0])
+
+        def check(body):
+            v.obj(body, "the body", ("day",), ("ranges", "severity"))
+            v.day(body)
+            if "ranges" not in body and "severity" not in body:
+                raise v.Invalid("an amendment needs ranges or severity")
+            if "ranges" in body:
+                v.ranges(body["ranges"], adv.package[0])
+            if "severity" in body:
+                v.integer(body["severity"], "severity", 0, 100)
+
+        def decide(body):
+            self.not_withdrawn(adv)
+            event = {"t": "amend", "advisory_id": adv.advisory_id, "day": body["day"]}
+            if "ranges" in body:
+                event["ranges"] = [{"introduced": r["introduced"], "fixed": r["fixed"]}
+                                   for r in body["ranges"]]
+            if "severity" in body:
+                event["severity"] = body["severity"]
+            return event
+        return self.change(caller, path, raw, headers, check, decide)
+
+    def post_withdrawal(self, caller, ids, path, raw, headers, **_):
+        adv = self.advisory(ids[0])
 
         def check(body):
             v.obj(body, "the body", ("day",))
             v.day(body)
 
         def decide(body):
-            if self.state.advisories[advisory_id].exploited_day is not None:
-                raise Refusal(409, "already_exploited", "this advisory is already flagged")
-            return {"t": "exploited", "advisory_id": advisory_id, "day": body["day"]}
+            self.not_withdrawn(adv)
+            return {"t": "withdraw", "advisory_id": adv.advisory_id, "day": body["day"]}
+        return self.change(caller, path, raw, headers, check, decide)
+
+    def post_acceptance(self, caller, path, raw, headers, **_):
+        def check(body):
+            v.obj(body, "the body", ("deployment_id", "advisory_id", "until", "day"))
+            v.identifier(body["deployment_id"], "deployment_id")
+            v.identifier(body["advisory_id"], "advisory_id")
+            day = v.day(body)
+            v.integer(body["until"], "until", day)
+
+        def decide(body):
+            dep = self.deployment(caller, body["deployment_id"])
+            if body["advisory_id"] not in dep.open:
+                raise Refusal(409, "not_exposed",
+                              f"{dep.deployment_id} has no open exposure to "
+                              f"{body['advisory_id']}")
+            return {"t": "accept", "deployment_id": dep.deployment_id,
+                    "advisory_id": body["advisory_id"], "until": body["until"],
+                    "day": body["day"], "_status": 201}
         return self.change(caller, path, raw, headers, check, decide)
 
     def get_advisory(self, ids, **_):
@@ -415,13 +500,13 @@ class Service:
                                   f"{ecosystem} {row['package']} {row['version']} "
                                   "is not released")
                 running[package] = row["version"]
-            # The event keeps what changed since the deployment's previous scan (most scans
-            # change one package): the journal and the export stay small over a long history.
-            before = self.state.deployments[deployment_id].packages
+            # The event keeps what changed since the deployment's scan accepted before it
+            # (most scans change one package): the journal and the export stay small.
+            before = self.state.deployments[deployment_id].told
             return {"t": "scan", "deployment_id": deployment_id, "day": body["day"],
                     "drop": [list(p) for p in before if p not in running],
                     "set": [[*p, text] for p, text in running.items() if before.get(p) != text]}
-        return self.change(caller, path, raw, headers, check, decide)
+        return self.change(caller, path, raw, headers, check, decide, late=True)
 
     def get_deployment(self, caller, ids, query, **_):
         dep = self.deployment(caller, ids[0])
@@ -467,14 +552,30 @@ class Service:
         values = params.get("as_of")
         if not values:
             return None
-        text = values[0]
-        if not (text.isascii() and text.isdigit()):
-            raise invalid("as_of must be a day")
-        day = int(text)
-        if not self.state.as_of_floor <= day <= self.state.day:
-            raise invalid(f"as_of must be a day from {self.state.as_of_floor} "
-                          f"to {self.state.day}")
+        day = self.day_param(values[0], "as_of", self.state.as_of_floor)
         return None if day == self.state.day else day
+
+    def day_param(self, text: str, name: str, lowest: int) -> int:
+        if not (text.isascii() and text.isdigit()):
+            raise invalid(f"{name} must be a day")
+        day = int(text)
+        if not lowest <= day <= self.state.day:
+            raise invalid(f"{name} must be a day from {lowest} to {self.state.day}")
+        return day
+
+    def past(self, params: dict) -> tuple[int | None, int | None]:
+        """(`as_of`, cut) for a read of the past (stage 4, "Reading what was known"): the day
+        read (None: now) and, with `known`, the sequence number before which the requests
+        known at the end of day `known` were accepted (None: everything known now)."""
+        day = self.as_of(params)
+        values = params.get("known")
+        if values is None:
+            return day, None
+        if not params.get("as_of"):
+            raise invalid("known needs as_of")
+        as_of = self.state.day if day is None else day
+        known = self.day_param(values[0], "known", max(as_of, self.state.settled))
+        return day, self.state.cut(known)
 
     def get_exposures(self, caller, query, **_):
         params = parse_qs(query, keep_blank_values=True)
@@ -507,7 +608,7 @@ class Service:
             if len(parts) != 2 or not all(rules.is_id(p) for p in parts):
                 raise invalid("after must be <deployment_id>/<advisory_id>")
             after = tuple(parts)
-        day = self.as_of(params)
+        day, cut = self.past(params)
         rows, more = [], False
         for deployment_id in deps:
             if after is not None and deployment_id < after[0]:
@@ -518,7 +619,7 @@ class Service:
                     continue
                 exposures = dep.open
             else:
-                exposures = state.open_then(dep, day)
+                exposures = dep.open_then(day, cut)
             for advisory_id in sorted(exposures):
                 e = exposures[advisory_id]
                 if (after is not None and (deployment_id, advisory_id) <= after) or (
@@ -527,8 +628,7 @@ class Service:
                 if len(rows) == limit:
                     more = True
                     break
-                rows.append(state.exposure_now(dep, e) if day is None
-                            else state.exposure_then(dep, e, day))
+                rows.append(state.row(dep, e, day, cut))
             if more:
                 break
         return 200, {"exposures": rows, "has_more": more}
@@ -548,4 +648,4 @@ class Service:
         return self.change(caller, path, raw, headers, check, decide)
 
     def get_summary(self, query, **_):
-        return 200, self.state.summary(self.as_of(parse_qs(query, keep_blank_values=True)))
+        return 200, self.state.summary(*self.past(parse_qs(query, keep_blank_values=True)))

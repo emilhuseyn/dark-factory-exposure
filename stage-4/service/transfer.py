@@ -1,15 +1,18 @@
 """State transfer (spec §13 and stage 2, "Upgrades"): the export document and its import.
 
 An export is the journal: `{"format", "version", "records", "digest"}`, where `digest` is a
-salted sha256 over the canonical records. This service writes version 3. It also imports
-version 2 (the stage-2 service: releases require nothing) and version 1 (the stage-1 service:
-every package is `plain`, and the responses it completed are kept byte for byte as the
-stage-1 service sent them). After importing an older version, reads of the past start at the
-highest day the document records.
+salted sha256 over the canonical records. This service writes version 4. It also imports
+version 3 (the stage-3 service: no amendments, withdrawals, late flags, late scans or
+acceptances; its advisory responses carry no `amended_day` or `withdrawn_day`), version 2 (the
+stage-2 service: releases require nothing) and version 1 (the stage-1 service: every package
+is `plain`, and the responses it completed are kept byte for byte as the stage-1 service sent
+them). After importing an older version, no late scan or `known` read reaches before the
+highest day the document records, and after version 1 or 2 no read of the past either.
 
-A version-3 record keeps a request body's sha256 (enough to recognise a retry) and leaves out
-the text of a response that applying its event returns: replaying the records makes it again,
-byte for byte, with this stage's records. Versions 1 and 2 hold both texts.
+A version-3 or version-4 record keeps a request body's sha256 (enough to recognise a retry)
+and leaves out the text of a response that applying its event returns: replaying the records
+makes it again, byte for byte. Versions 1 and 2 hold both texts. Sequence numbers, and so the
+cut points of `known` reads, are made again by the replay: they count the accepted events.
 """
 from __future__ import annotations
 
@@ -19,8 +22,8 @@ import json
 from .journal import canonical
 
 FORMAT = "exposure-journal"
-VERSION = 3
-SALTS = {1: b"exposure-export-v1\n", 2: b"exposure-export-v2\n", 3: b"exposure-export-v3\n"}
+VERSION = 4
+SALTS = {n: b"exposure-export-v%d\n" % n for n in (1, 2, 3, 4)}
 
 # Stage-1 responses were sent with keys in the order its code built them. A stage-1 export
 # stores them with sorted keys; this order restores the bytes it sent. It mirrors the response
@@ -104,9 +107,18 @@ def _from_stage1(record: dict) -> dict:
             "k": [caller, key, path, body, status, response_text(_stage1_order(response))]}
 
 
-def read(doc) -> tuple[list[dict], list[str], bool]:
+def _from_stage3(record: dict) -> dict:
+    """A stage-3 record as this service records it: an advisory's response made again as the
+    stage-3 service made it (without `amended_day` and `withdrawn_day`)."""
+    event = record.get("e")
+    if event is None or event.get("t") not in ("advisory", "exploited"):
+        return record
+    return {**record, "e": {**event, "stage": 3}}
+
+
+def read(doc) -> tuple[list[dict], list[str], int]:
     """The records of an export document, checked, their canonical texts as this service
-    journals them, and whether it comes from an older stage's service; raises NotAnExport."""
+    journals them, and the version of the document; raises NotAnExport."""
     if not isinstance(doc, dict) or set(doc) != {"format", "version", "records", "digest"} \
             or doc["format"] != FORMAT or type(doc["version"]) is not int \
             or doc["version"] not in SALTS or not isinstance(doc["records"], list) \
@@ -122,7 +134,8 @@ def read(doc) -> tuple[list[dict], list[str], bool]:
     if records and not (isinstance(records[0], dict) and isinstance(records[0].get("e"), dict)
                         and records[0]["e"].get("t") == "reset"):
         raise NotAnExport("the records do not start with a reset")
-    if doc["version"] == 1:
-        records = [_from_stage1(r) for r in records]
+    if doc["version"] in (1, 3):
+        convert = _from_stage1 if doc["version"] == 1 else _from_stage3
+        records = [convert(r) for r in records]
         texts = [canonical(r) for r in records]
-    return records, texts, doc["version"] < VERSION
+    return records, texts, doc["version"]

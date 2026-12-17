@@ -1,5 +1,5 @@
-"""Measure the planner without Docker or HTTP: play world_3 quarters against the service
-in-process, once with the §14 starting policy and once with the default planner.
+"""Measure the planner without Docker or HTTP: play world_4 quarters against the service
+in-process, once with the starting policy (PLANNER=start) and once with the default planner.
 
     python devtools/inproc_quarter.py --sim <kickoff>/challenges/exposure/test --seeds 1 2 3
     python devtools/inproc_quarter.py --sim ... --largest --seeds 7
@@ -21,7 +21,7 @@ from service.api import RawJson, Service, settle_memory  # noqa: E402
 
 
 class Local:
-    """world_3.Http's interface over an in-process Service."""
+    """world_4.Http's interface over an in-process Service."""
 
     def __init__(self, mode: str, folder: str, error):
         self.service = Service(folder, mode)
@@ -69,7 +69,7 @@ class Local:
 def play(sim, quarter, mode):
     with tempfile.TemporaryDirectory() as folder:
         service = Local(mode, folder, sim.WorldError)
-        world = sim.World(quarter, service, 3)
+        world = sim.World(quarter, service, 4)
         world.play()
         sim.audit(world)
         print(mode, "slowest", round(service.slowest * 1000), "ms", service.slowest_call, flush=True)
@@ -78,15 +78,15 @@ def play(sim, quarter, mode):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--sim", required=True, help="folder holding world_3.py and held.py")
+    parser.add_argument("--sim", required=True, help="folder holding world_4.py and held.py")
     parser.add_argument("--seeds", type=int, nargs="+", default=[1, 2, 3])
     parser.add_argument("--largest", action="store_true")
     parser.add_argument("--start-cache", help="JSON file remembering start_loss per quarter")
-    parser.add_argument("--profile", default="standard", help="world_3 profile")
+    parser.add_argument("--profile", default="standard", help="world_4 profile")
     args = parser.parse_args()
     sys.path.insert(0, args.sim)
     import held  # pylint: disable=import-outside-toplevel
-    import world_3 as sim  # pylint: disable=import-outside-toplevel
+    import world_4 as sim  # pylint: disable=import-outside-toplevel
     sizes = sim.largest(args.profile) if args.largest else {}
     scores = []
     for seed in args.seeds:
