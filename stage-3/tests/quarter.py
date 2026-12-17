@@ -98,7 +98,9 @@ def main():
     ap.add_argument("--start-url")
     ap.add_argument("--image")
     ap.add_argument("--keep", action="store_true")
-    ap.add_argument("--stage", type=int, default=2)
+    ap.add_argument("--stage", type=int, default=3)
+    ap.add_argument("--profiles", nargs="*", default=["standard"],
+                    help="stage 3: standard shared staggered")
     a = ap.parse_args()
     world_1, held, base_world = load_world(a.stage)
     boxes = []
@@ -115,10 +117,18 @@ def main():
         s = Container(image, 18512, {"PLANNER": "start"})
         boxes = [d, s]
         url, start_url = d.url, s.url
-    jobs = [(seed, "default", {}) for seed in a.seeds] + \
-           [(seed, "largest", base_world.largest()) for seed in a.largest]
+    def kwargs(profile, big):
+        kw = dict(world_1.largest(profile)) if big and a.stage >= 3 else dict(base_world.largest()) if big else {}
+        if a.stage >= 3:
+            kw["profile"] = profile
+        return kw
+
+    profiles = a.profiles if a.stage >= 3 else [None]
+    jobs = [(seed, (profile or "default"), kwargs(profile, False)) for profile in profiles for seed in a.seeds]
+    jobs += [(seed, (profile or "default") + "/big", kwargs(profile, True)) for profile in profiles
+             for seed in a.largest]
     rows, worst = [], False
-    print(f"{'seed':>6} {'size':>8} {'start_loss':>14} {'loss':>14} {'score':>6} {'slowest':>8} {'calls':>7}  note")
+    print(f"{'seed':>6} {'profile':>14} {'start_loss':>14} {'loss':>14} {'score':>6} {'slowest':>8} {'calls':>7}  note")
     try:
         for seed, size, kw in jobs:
             quarter = world_1.make_quarter(seed, **kw)
@@ -140,7 +150,7 @@ def main():
             if slow >= 1.0:
                 note += "[SLOW >= 1 s] "
                 worst = True
-            print(f"{seed:>6} {size:>8} {start_loss if start_loss is not None else '-':>14} "
+            print(f"{seed:>6} {size:>14} {start_loss if start_loss is not None else '-':>14} "
                   f"{loss if loss is not None else '-':>14} {score:>6} {slow:>8.3f} {calls:>7}  {note}", flush=True)
             rows.append(score)
     finally:

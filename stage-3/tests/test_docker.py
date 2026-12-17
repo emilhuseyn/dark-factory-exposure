@@ -380,3 +380,65 @@ def test_L53_L59_reset_and_import_are_durable_across_kill9(box):
     s = svc_of(box)
     assert _view(s) == before
     s.close()
+
+
+def _history_calls(s):
+    """A small timeline (plain libz) with known as_of answers; returns the days to read."""
+    s.reset().expect(204)
+    for v in ("1.0.0", "1.1.0", "1.2.0"):
+        s.release("libz", v, 0).expect(201)
+    s.release("app", "1.0.0", 0, requires=[{"package": "libz", "range": {"introduced": None, "fixed": None}}]).expect(201)
+    s.advisory("A1", "libz", [rng("1.0.0", "1.2.0")], 75, 120, 0).expect(201)
+    s.scan("d1", {"libz": "1.0.0"}, 1).expect(200)
+    s.change("d1", 3, criticality=5).expect(200)
+    s.exploit("A1", 4).expect(200)
+    s.scan("d1", {"libz": "1.1.0", "app": "1.0.0"}, 6).expect(200)
+    s.scan("d1", {"libz": "1.2.0"}, 9).expect(200)
+    s.scan("d1", {"libz": "1.0.0", "app": "1.0.0"}, 12).expect(200)
+    s.release("tick", "1.0.0", 20).expect(201)
+    return list(range(0, 21))
+
+
+def _past(s, days):
+    return {(d, what): s.call("GET", path, OPS, params={"as_of": d}).json
+            for d in days for what, path in (("ex", "/exposures"), ("sum", "/summary"), ("dep", "/deployments/d1"))}
+
+
+def test_A6_L10_past_reads_survive_kill9_and_the_exact_bytes_are_the_same(box):
+    """as_of reads are the same after a restart that gives the process no chance to shut down."""
+    s = svc_of(box)
+    days = _history_calls(s)
+    before = _past(s, days)
+    raw_before = {d: httpx.get(box.url + "/summary", params={"as_of": d}, headers={"Authorization": f"Bearer {OPS}"}).content
+                  for d in days}
+    assert before[(4, "sum")]["exploited_open"] == 1 and before[(2, "ex")]["exposures"][0]["exploited"] is False
+    s.close()
+    box.kill9()
+    box.start()
+    s = svc_of(box)
+    assert _past(s, days) == before
+    for d in days:
+        assert httpx.get(box.url + "/summary", params={"as_of": d}, headers={"Authorization": f"Bearer {OPS}"}).content \
+            == raw_before[d]
+    s.scan("d1", {"libz": "1.2.0"}, 25).expect(200)                       # history goes on after the restart
+    assert _past(s, days) == before
+    s.close()
+
+
+def test_A6_X6_past_reads_survive_export_import_inside_a_restarted_container(box):
+    s = svc_of(box)
+    days = _history_calls(s)
+    before = _past(s, days)
+    doc = s.export().expect(200)
+    s.close()
+    box.kill9()
+    box.start()
+    s = svc_of(box)
+    s.reset().expect(204)
+    s.import_(doc).expect(204)
+    s.close()
+    box.kill9()
+    box.start()
+    s = svc_of(box)
+    assert _past(s, days) == before
+    s.close()

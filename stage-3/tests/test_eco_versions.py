@@ -19,12 +19,14 @@ def test_E1_E3_release_with_each_ecosystem_carries_it(fresh, eco):
     """Ecosystems: a release may carry `ecosystem`; every record carries it beside the package."""
     ver = vers.CHAINS[eco][3]
     j = fresh.release("libz", ver, 4, ecosystem=eco).expect(201)
-    assert j == {"release": {"ecosystem": eco, "package": "libz", "version": ver, "day": 4}}
+    assert j == {"release": {"ecosystem": eco, "package": "libz", "version": ver, "day": 4,
+                                "requires": []}}
 
 
 def test_E1_E3_absent_ecosystem_is_plain_and_record_says_plain(fresh):
     j = fresh.release("libz", "1.2.0", 4).expect(201)
-    assert j == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 4}}
+    assert j == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 4,
+                                "requires": []}}
     a = fresh.advisory("A1", "libz", [rng(None, None)], 5, 5, 4).expect(201)["advisory"]
     assert a["ecosystem"] == "plain"
     fresh.scan("d1", {"libz": "1.2.0"}, 4).expect(200)
@@ -119,7 +121,8 @@ def test_E3_every_record_carries_ecosystem(fresh):
     assert d["packages"] == [{"ecosystem": "heron", "package": "libz", "version": "1.0"}]
     ex = fresh.exposures().expect(200)["exposures"]
     assert ex == [{"deployment_id": "d2", "advisory_id": "A1", "ecosystem": "heron", "package": "libz",
-                   "version": "1.0", "opened_day": 5, "fix_by": 35, "exploited": True, "overdue": False}]
+                   "version": "1.0", "opened_day": 5, "fix_by": 35, "exploited": True, "overdue": False,
+                   "via": ["libz"]}]
     plan = fresh.plan(5, 5).expect(201)["plan"]
     assert plan["upgrades"] == [{"deployment_id": "d2", "ecosystem": "heron", "package": "libz",
                                  "version": "2.0"}]

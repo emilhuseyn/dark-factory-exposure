@@ -121,7 +121,8 @@ def test_L15_range_validation_accepts_ordered_pair(fresh):
 def test_L25_release_response_and_duplicates(fresh):
     """§6: 201 {"release": {...}}; same package+version again → 409 already_released."""
     j = fresh.release("libz", "1.2.0", 4).expect(201)
-    assert j == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 4}}
+    assert j == {"release": {"ecosystem": "plain", "package": "libz", "version": "1.2.0", "day": 4,
+                                "requires": []}}
     fresh.release("libz", "1.2.0", 4).expect(409, "already_released")
     fresh.release("libz", "1.2.0", 9).expect(409, "already_released")          # day does not matter
     fresh.release("libz", "1.2.1", 9).expect(201)
@@ -545,7 +546,7 @@ def test_L35_exposure_record_exact_fields(seeded):
     j = seeded.exposures().expect(200)
     assert j == {"exposures": [{"deployment_id": "d1", "advisory_id": "A1", "ecosystem": "plain", "package": "libz",
                                 "version": "1.0.0", "opened_day": 4, "fix_by": 34,
-                                "exploited": False, "overdue": False}], "has_more": False}
+                                "exploited": False, "overdue": False, "via": ["libz"]}], "has_more": False}
 
 
 # ---- L32 changes ---------------------------------------------------------------------------

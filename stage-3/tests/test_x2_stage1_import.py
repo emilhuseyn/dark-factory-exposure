@@ -22,7 +22,14 @@ import pytest
 from helpers import BASE, Svc
 
 HERE = pathlib.Path(__file__).resolve().parent
-STAGE1 = pathlib.Path(os.environ.get("EXPOSURE_STAGE1_DIR", HERE.parents[1] / "stage-1"))
+def _frozen(name):
+    for base in (HERE.parents[1], pathlib.Path("/mnt/c/df-run/result"), pathlib.Path("C:/df-run/result")):
+        if (base / name / "Dockerfile").is_file():
+            return base / name
+    return HERE.parents[1] / name
+
+
+STAGE1 = pathlib.Path(os.environ.get("EXPOSURE_STAGE1_DIR", _frozen("stage-1")))
 PORT = int(os.environ.get("EXPOSURE_STAGE1_PORT", "18601"))
 WORLD_DIRS = [os.environ.get("EXPOSURE_WORLD_DIR", ""),
               "/mnt/c/df-run/starfield-buildathon-2026/challenges/exposure/test",
@@ -139,6 +146,17 @@ def test_X2_stage1_export_imports_replays_and_quarter_continues(stage1):
         assert (again.status_code, again.json()) == (status, answer)
     finally:
         c.close()
+    # ledger X5/C-D7: after an older-stage import as_of is at least the document's highest day
+    s = Svc(BASE)
+    top = s.summary(world.ops).expect(200)["day"]
+    assert top >= 1
+    for path in ("/exposures", "/summary"):
+        s.call("GET", path, world.ops, params={"as_of": top - 1}).expect(422, "validation_failed")
+        s.call("GET", path, world.ops, params={"as_of": top}).expect(200)
+    dep0 = next(iter(world.deployments))
+    s.call("GET", f"/deployments/{dep0}", world.ops, params={"as_of": top - 1}).expect(422, "validation_failed")
+    s.call("GET", f"/deployments/{dep0}", world.ops, params={"as_of": top}).expect(200)
+    s.close()
     # new reads show plain
     s = Svc(BASE)
     dep = next(iter(world.deployments))
