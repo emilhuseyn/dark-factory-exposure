@@ -243,3 +243,49 @@ def test_X4_tampered_stage2_document_is_422(stage2):
     _import(bad).expect(422, "validation_failed")
     assert s.summary().json == ref
     s.close()
+
+
+# ---- S3-9: the as_of floor is durable, carried by a later export, and cleared by reset ---------------
+
+from test_docker import Box, image  # noqa: E402,F401  (the stage-3 image fixture and container helper)
+from helpers import OPS as _OPS  # noqa: E402
+
+
+def test_X5_S3_9_floor_survives_a_kill9_restart_a_later_export_and_is_cleared_by_reset(stage2, image):
+    world, doc, raws, top, http = _play_and_export(stage2, 6, 8, deployments=12, teams=3, packages=9,
+                                                    advisories=24, days=16)
+    http.close()
+    assert top >= 2
+    box = Box(image, port=18436)
+    try:
+        box.wait()
+        s = Svc(box.url, timeout=30)
+        s.import_(doc).expect(204)
+
+        def floor_ok(svc):
+            for path in ("/exposures", "/summary"):
+                svc.call("GET", path, world.ops, params={"as_of": top - 1}).expect(422, "validation_failed")
+                svc.call("GET", path, world.ops, params={"as_of": top}).expect(200)
+
+        floor_ok(s)
+        s.close()
+        box.kill9()
+        box.start()
+        s = Svc(box.url, timeout=30)
+        floor_ok(s)                                        # journalled: survives the restart
+        later = s.export().expect(200)
+        s.reset().expect(204)                              # reset clears it
+        s.import_(later).expect(204)
+        floor_ok(s)                                        # a later export carries the floor
+        s.close()
+        box.kill9()
+        box.start()
+        s = Svc(box.url, timeout=30)
+        floor_ok(s)
+        s.reset().expect(204)
+        s.release("after-reset", "1.0.0", 3).expect(201)
+        s.call("GET", "/summary", _OPS, params={"as_of": 0}).expect(200)      # no floor after a reset
+        s.call("GET", "/summary", _OPS, params={"as_of": 3}).expect(200)
+        s.close()
+    finally:
+        box.stop()
