@@ -138,3 +138,12 @@ def test_L58_scan_atomic_on_error_and_30_packages_accepted(fresh):
     assert len(fresh.packages("d1")) == 30
     fresh.scan("d1", {names[0]: "1.0.0", "ghost": "1.0.0"}, 2).expect(409, "unknown_release")
     assert len(fresh.packages("d1")) == 30        # the refused scan changed nothing
+
+
+def test_L48_permission_before_path_404_for_every_role(seeded):
+    """Ledger 48: feed POSTing a scan for an unknown deployment is 403; the scanner gets 404."""
+    seeded.call("POST", "/deployments/nope/scans", FEED, {"day": 0, "packages": []}).expect(403, "forbidden")
+    seeded.call("POST", "/deployments/nope/scans", SCAN, {"day": 0, "packages": []}).expect(404, "not_found")
+    seeded.call("POST", "/deployments/nope/changes", SCAN, {"day": 0, "criticality": 1}).expect(403)
+    seeded.call("POST", "/deployments/nope/changes", OPS, {"day": 0, "criticality": 1}).expect(404)
+    seeded.call("POST", "/advisories/nope/exploited", OPS, {"day": 0}).expect(403)

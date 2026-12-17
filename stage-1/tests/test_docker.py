@@ -351,3 +351,32 @@ def test_L9_L10_start_time_and_state_at_full_volume(image):
         print(f"start after kill with full volume: {took:.1f} s")
     finally:
         b.stop()
+
+
+def test_L53_L59_reset_and_import_are_durable_across_kill9(box):
+    """Ledger 53/59: reset is durable and clears token history, keys and plans; import is durable."""
+    s = svc_of(box)
+    _populate(s)
+    s.reset().expect(204)                                  # clears rotated tokens, keys, plans
+    s.close()
+    box.kill9()
+    box.start()
+    s = svc_of(box)
+    assert s.summary().json == {"day": 0, "open_exposures": 0, "overdue": 0, "exploited_open": 0, "risk": 0}
+    s.call("GET", "/deployments/d1", "t1-rotated").expect(401)
+    s.call("GET", "/deployments/d1", T1).expect(200)
+    s.plan(7, 2).expect(201)                               # no plan for day 7 survived
+    s.tokens(7, team_id="t1", token="t1-rotated").expect(200)   # token history was cleared
+    s.call("POST", "/releases", FEED, {"package": "other", "version": "1.0.0", "day": 7},
+           key="kept").expect(201)                         # the old key "kept" is gone
+    # import is durable
+    _populate_after = s.export().expect(200)
+    s.reset().expect(204)
+    s.import_(_populate_after).expect(204)
+    before = _view(s)
+    s.close()
+    box.kill9()
+    box.start()
+    s = svc_of(box)
+    assert _view(s) == before
+    s.close()
