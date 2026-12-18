@@ -50,6 +50,7 @@ stale_time for scans). Seats: B builder, T tester, R reviewer. Evidence: `T:` te
 - F-D7 `known` equal to the highest accepted day gives the same as `as_of` alone. The spec names `known` for GET /exposures and GET /summary only; on GET /deployments it is an unknown query parameter and is ignored (stage-1 decision D4).
 - F-D8 (corrected after the reviewer's challenge) After a stage-3 import, the floor of the document's highest day applies to late scans (409 stale_time) and `known` (422) only, NOT to `as_of`: the stage-3 document carries full history, so as_of reads before the floor answer from it. After a stage-1 or stage-2 import, the floor applies to `as_of` (stage-3 rule) as well as to late scans and `known`.
 - F-D9 Order of the flag's state checks: `409 withdrawn`, then `409 already_exploited`, then `409 before_publication`. A second flag (with or without `since`) is `already_exploited`; it never re-dates the advisory.
+- F-D10 Planner valuation budget: primarily WORK-based (fixed node/set caps per deployment and per plan), so plans are deterministic for a given state. A wall-clock guard (~650 ms for the greedy phase) is only a last-resort safety net. Rule-4 fill stays exact and unbudgeted; every greedy add still passes rule 3 and the slot check. Reason: reproducible scores and audits, and no silent degradation on a loaded grader.
 
 ## Reviewer sharpenings (binding, added after the ledger challenge)
 
