@@ -27,7 +27,7 @@ def timeline(s):
 def battery(s, top):
     out = {}
     for as_of in range(0, top + 1):
-        for known in sorted({None, as_of, min(top, as_of + 3), 12, 14, top}):
+        for known in [None] + sorted({as_of, min(top, as_of + 3), 12, 14, top}):
             if known is not None and known < as_of:
                 continue
             out[("ex", as_of, known)] = s.exposures_at(as_of, known)

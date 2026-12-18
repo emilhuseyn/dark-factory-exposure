@@ -183,14 +183,17 @@ def test_X7_F_D8_floors_for_late_scans_as_of_and_known(stage3):
         s.call("GET", path, world.ops, params={"as_of": top, "known": top}).expect(200)
         s.call("GET", path, world.ops, params={"as_of": top + 1}).expect(422)
     # a scan dated before the highest day is stale_time, even inside the 14 days a late scan may lag
-    now = s.packages(dep)
+    def pk():
+        d = s.deployment(dep, world.ops).expect(200)["deployment"]
+        return {p["package"]: p["version"] for p in d["packages"]}
+    now = pk()
     items = [(x["ecosystem"], x["package"], x["version"])
              for x in s.deployment(dep, world.ops).expect(200)["deployment"]["packages"]]
     for late in (top - 1, max(0, top - 3)):
         if late < top:
             s.scan_items(dep, items, late, token=world.scanner).expect(409, "stale_time")
     s.scan_items(dep, items, top, token=world.scanner).expect(200)
-    assert s.packages(dep) == now
+    assert pk() == now
     # the floor is kept after more history
     s.release("x7-later", "1.0.0", top + 3, token=world.feed).expect(201)
     s.call("GET", "/summary", world.ops, params={"as_of": top - 1, "known": top - 1}).expect(422)

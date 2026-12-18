@@ -274,7 +274,9 @@ def test_K2_a_late_scan_accepted_after_the_cut_is_not_known_even_when_dated_befo
 def test_K2_amendments_and_late_flags_are_known_only_from_their_own_cut(fresh):
     history_for_known(fresh)
     # severity: 75 until the amendment of day 13 (+30 days -> fix_by 35 for d1, opened day 5)
-    e = {x["deployment_id"]: x for x in fresh.exposures_at(13, 12)}
+    e = {x["deployment_id"]: x for x in fresh.exposures_at(12, 12)}
+    assert e["d1"]["fix_by"] == 5 + 30 and e["d1"]["overdue"] is False
+    e = {x["deployment_id"]: x for x in fresh.exposures_at(12, 13)}                    # S4-4: not for days before it
     assert e["d1"]["fix_by"] == 5 + 30 and e["d1"]["overdue"] is False
     e = {x["deployment_id"]: x for x in fresh.exposures_at(13, 13)}
     assert e["d1"]["fix_by"] == 5 + 7 and e["d1"]["overdue"] is True                           # severity 95
@@ -288,9 +290,13 @@ def test_K2_amendments_and_late_flags_are_known_only_from_their_own_cut(fresh):
 
 def test_K2_weights_in_a_known_summary_use_what_was_known(fresh):
     history_for_known(fresh)
-    # as of day 13 as known at the end of day 12: severity 75, not exploited: d1 (crit 3), d2 (2), d3 (5)
-    assert fresh.summary_at(13, 12).expect(200)["risk"] == (3 + 2 + 5) * 75
-    # known on day 13: severity 95, all three overdue? opened 5, 4, 6; fix_by 12, 11, 13: d3 is not (13 > 13 is false)
+    # as of day 12 as known at the end of day 12: severity 75 (fix_by open + 30), nothing overdue
+    s = fresh.summary_at(12, 12).expect(200)
+    assert s["overdue"] == 0 and s["risk"] == 3 * 75 + 2 * 75 + 5 * 75
+    # the same day known on day 13: the amendment of day 13 changes reads of days from 13, not day 12 (S4-4)
+    s = fresh.summary_at(12, 13).expect(200)
+    assert s["overdue"] == 0 and s["risk"] == 3 * 75 + 2 * 75 + 5 * 75
+    # day 13 known on day 13: opened 5, 4, 6; fix_by 12, 11, 13: d1 and d2 overdue, d3 not (13 > 13 is false)
     s = fresh.summary_at(13, 13).expect(200)
     assert s["overdue"] == 2 and s["risk"] == 3 * 95 * 5 + 2 * 95 * 5 + 5 * 95
 
@@ -298,7 +304,7 @@ def test_K2_weights_in_a_known_summary_use_what_was_known(fresh):
 def test_K2_known_reads_are_stable_when_more_history_arrives(fresh):
     history_for_known(fresh)
     snap = {(a, k): (fresh.exposures_at(a, k), fresh.summary_at(a, k).json)
-            for a, k in ((5, 5), (5, 10), (6, 10), (6, 12), (13, 12), (13, 13), (12, 14))}
+            for a, k in ((5, 5), (5, 10), (6, 10), (6, 12), (12, 12), (13, 13), (12, 14))}
     fresh.scan("d1", {"libz": "1.2.0"}, 15).expect(200)
     fresh.scan("d2", {"libz": "1.2.0"}, 9).expect(200)                          # another late scan, accepted now
     fresh.release("tick", "1.0.2", 20).expect(201)
