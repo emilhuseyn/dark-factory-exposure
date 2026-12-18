@@ -1,0 +1,16 @@
+{
+  "includeCoAuthoredBy": false,
+  "autoMemoryEnabled": false,
+  "theme": "dark",
+  "claudeMdExcludes": [
+    "C:/Users/Emil/.claude/CLAUDE.md",
+    "C:\\Users\\Emil\\.claude\\CLAUDE.md",
+    "**/.claude/CLAUDE.md",
+    "**/CLAUDE.local.md"
+  ],
+  "permissions": {
+    "deny": [
+      "Skill"
+    ]
+  }
+}

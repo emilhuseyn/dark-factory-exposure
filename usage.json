@@ -1,0 +1,24 @@
+{
+  "workspace": "C:\\df-run",
+  "sessions": 4,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 1746,
+      "cache_write": 4516976,
+      "cache_read": 312480561,
+      "output": 739672,
+      "first": "2026-12-17T07:44:50.010Z",
+      "last": "2026-12-18T12:57:39.691Z",
+      "sessions": 2
+    },
+    "claude-opus-5-5": {
+      "input": 2314,
+      "cache_write": 4141000,
+      "cache_read": 417874072,
+      "output": 880254,
+      "first": "2026-12-17T07:42:04.987Z",
+      "last": "2026-12-18T13:01:22.454Z",
+      "sessions": 2
+    }
+  }
+}
