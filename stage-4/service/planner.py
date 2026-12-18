@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import time
 
 from . import rules
 from .versions import key
@@ -36,6 +37,14 @@ HORIZON = 7
 # (days to the deployment's next window) ** 0.25, in thousandths, for 1 to 7 days
 WAIT_FACTOR = (1000, 1189, 1316, 1414, 1495, 1565, 1627)
 SET_SEARCH_NODES = 40          # sets tried per (deployment, package, target) when valuing
+# A plan must come back well within a second. Valuing sets that need mending is bounded by
+# work, so a plan is the same on any machine: deployments are valued in the order of what
+# their exposures weigh, and once a plan's valuation has tried VALUE_NODES search nodes, a
+# set that needs mending is no longer valued. Only as a last resort on a slow machine, the
+# greedy choice stops GREEDY_SECONDS after the plan began. Rule 4 then fills the plan
+# exactly, however long that takes.
+VALUE_NODES = 5000
+GREEDY_SECONDS = 0.65
 # An advisory not flagged yet may be exploited already (a flag can come late) or soon. The
 # planner's estimate: exploitation, when it comes (with the advisory's likelihood, per mille),
 # begins on average EXPLOIT_DAYS after publication, and a share LATE_FLAGS of flags arrive up
@@ -89,6 +98,7 @@ class Plan:  # pylint: disable=too-many-instance-attributes
     """A plan being built: its upgrades, slots used, and the rule-3 and rule-4 checks."""
 
     def __init__(self, state, day: int, slots: int):
+        self.started = time.monotonic()
         self.state, self.day, self.slots = state, day, slots
         self.deps = list(eligible(state, day))
         self.running = {dep.deployment_id: Running(state, dep) for dep in self.deps}
@@ -100,6 +110,8 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         self.shape = 0          # grows whenever a slot is taken (a plain upgrade, a new group)
         self.grouped: dict[tuple, set] = {}     # package -> versions the plan's groups move to
         self._newer: dict[tuple, list] = {}     # (deployment, package) -> newer versions
+        self._released: dict[tuple, list] = {}  # package -> released, not yanked versions
+        self.searched = 0                       # nodes `mend_search` has tried
         self._no_set: set = set()               # searches that found nothing, slots aside
         self._closers: dict[tuple, list] = {}   # (deployment, advisory) -> closing versions
 
@@ -121,7 +133,9 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         found = self._newer.get((deployment_id, package))
         if found is None:
             now = self.running[deployment_id].versions.get(package)
-            found = [] if now is None else [v for v in self.state.targets(package) if v > now]
+            if package not in self._released:
+                self._released[package] = self.state.targets(package)
+            found = [] if now is None else [v for v in self._released[package] if v > now]
             self._newer[(deployment_id, package)] = found
         return found
 
@@ -185,13 +199,22 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         options = [(required, v) for v in self.newer(deployment_id, required)
                    if required not in chosen and rules.inside(v, [wanted])]
         options += [(holder, v) for v in self.newer(deployment_id, holder) if holder not in chosen]
-        return [(p, v) for p, v in options if self.viable(deployment_id, chosen, p, v)]
+        if not options:
+            return []
+        asked: dict[tuple, list] = {}       # package -> ranges the set's moves require of it
+        for q, qv in chosen.items():
+            for d, w in self.state.needs(q, qv):
+                asked.setdefault(d, []).append(w)
+        return [(p, v) for p, v in options
+                if self.viable(deployment_id, chosen, p, v, asked.get(p, ()))]
 
-    def viable(self, deployment_id: str, chosen: dict, package: tuple, v) -> bool:
+    def viable(self, deployment_id: str, chosen: dict, package: tuple, v,
+               asked) -> bool:
         """Whether moving `package` to `v` could still be part of a set that keeps rule 3:
         not when it breaks a requirement that no later move can mend, between it and a package
         already fixed (moved by the plan or in `chosen`), or on a package the deployment does
-        not run. Leaving such moves out finds exactly the same sets."""
+        not run; `asked`: the ranges the moves in `chosen` require of `package`. Leaving such
+        moves out finds exactly the same sets."""
         run, moved, needs = self.running[deployment_id], self.moved[deployment_id], self.state.needs
         for d, wanted in needs(package, v):            # what the new release requires
             if d in chosen or d in moved or d not in run.versions:
@@ -201,10 +224,9 @@ class Plan:  # pylint: disable=too-many-instance-attributes
         for _, wanted in self.moved_needs[deployment_id].get(package, ()):
             if not rules.inside(v, [wanted]):          # what the plan's moves require of it
                 return False
-        for q, qv in chosen.items():                   # what the set's moves require of it
-            for d, wanted in needs(q, qv):
-                if d == package and not rules.inside(v, [wanted]):
-                    return False
+        for wanted in asked:                           # what the set's moves require of it
+            if not rules.inside(v, [wanted]):
+                return False
         return True
 
     def closing_set(self, deployment_id: str, package: tuple, targets, most: int | None = None):
@@ -244,6 +266,7 @@ class Plan:  # pylint: disable=too-many-instance-attributes
                 if nodes <= 0:
                     break
                 nodes -= 1
+            self.searched += 1
             if self.used + self.cost(chosen) > self.slots:
                 short = True
                 continue
@@ -466,8 +489,11 @@ class Best:  # pylint: disable=too-many-instance-attributes
         self._fit: dict = {}
         self.info: dict[tuple, tuple] = {}   # signature -> (number, set, plain upgrades, groups)
         self.failing = failing_teams(self.state, p.day)
-        for dep in p.deps:
-            self._consider(dep)
+        self.nodes_left = VALUE_NODES
+        stakes = [(self._stake(dep), dep) for dep in p.deps]
+        stakes.sort(key=lambda s: (-sum(s[0].values()), s[1].deployment_id))
+        for cost, dep in stakes:
+            self._consider(dep, cost)
 
     # ---- candidates ----
 
@@ -504,27 +530,38 @@ class Best:  # pylint: disable=too-many-instance-attributes
 
     def _sets(self, deployment_id: str, package, target) -> list:
         """Sets of upgrades that move `package` to `target` and keep rule 3 on their own,
-        found by mending broken requirements (newest choices first), a bounded number."""
+        found by mending broken requirements (newest choices first), a bounded number; none
+        that needs mending once the plan's VALUE_NODES are spent."""
         start = {package: target}
         if self.p.slots and self.p.broken(deployment_id, start) is None:
             return [start]                 # nothing to mend: the search would find only this
-        found, _ = self.p.mend_search(deployment_id, [start], nodes=SET_SEARCH_NODES,
+        if self.nodes_left <= 0:
+            return []
+        before = self.p.searched
+        found, _ = self.p.mend_search(deployment_id, [start],
+                                      nodes=min(SET_SEARCH_NODES, self.nodes_left),
                                       newest_first=True, enough=4)
+        self.nodes_left -= self.p.searched - before
         return found
 
-    def _consider(self, dep) -> None:
+    def _stake(self, dep) -> dict:
+        """What each open exposure of `dep` is expected to weigh over the horizon."""
+        advisories, day = self.state.advisories, self.p.day
+        return {a: exposure_cost(dep.criticality, advisories[a], day, self.state.fix_by(e),
+                                 self.chances(advisories[a]), accepted_days(dep, a, day))
+                for a, e in dep.open.items()}
+
+    def _consider(self, dep, cost: dict) -> None:
         p, deployment_id = self.p, dep.deployment_id
         run = p.running[deployment_id]
         wait = WAIT_FACTOR[next_window(p.day, dep.windows) - 1]
         if dep.team_id in self.failing:
             wait *= FAILING_SHARE
-        advisories = self.state.advisories
-        cost = {a: exposure_cost(dep.criticality, advisories[a], p.day, self.state.fix_by(e),
-                                 self.chances(advisories[a]), accepted_days(dep, a, p.day))
-                for a, e in dep.open.items()}
-        packages = sorted({e.package for e in dep.open.values()})
-        for package in packages:
-            for target in self._targets(deployment_id, package, dep):
+        exposed: dict[tuple, list] = {}
+        for e in dep.open.values():
+            exposed.setdefault(e.package, []).append(e)
+        for package in sorted(exposed):
+            for target in self._targets(deployment_id, exposed[package]):
                 for chosen in self._sets(deployment_id, package, target):
                     value = self._value(dep, run, chosen, cost, wait)
                     if value <= 0:
@@ -541,12 +578,12 @@ class Best:  # pylint: disable=too-many-instance-attributes
 
     # ---- choosing ----
 
-    def _targets(self, deployment_id: str, package, dep) -> list:
-        """The versions worth valuing for an exposed package: the oldest and the newest that
-        close one of its exposures, and the newest that closes them all."""
+    def _targets(self, deployment_id: str, exposures: list) -> list:
+        """The versions worth valuing for an exposed package (`exposures`: its open
+        exposures): the oldest and the newest that close one of them, and the newest that
+        closes them all."""
         p = self.p
-        each = [c for c in (p.closers(deployment_id, e) for e in dep.open.values()
-                            if e.package == package) if c]
+        each = [c for c in (p.closers(deployment_id, e) for e in exposures) if c]
         if not each:
             return []
         every = set.intersection(*(set(c) for c in each))
@@ -594,7 +631,7 @@ class Best:  # pylint: disable=too-many-instance-attributes
             if entry:
                 heap.append(entry[0])
         heapq.heapify(heap)
-        while heap:
+        while heap and time.monotonic() - p.started <= GREEDY_SECONDS:
             score, _, sig = heapq.heappop(heap)
             entry = self._entry(sig)
             if entry is None:

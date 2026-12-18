@@ -59,7 +59,10 @@ is ready. Nothing is downloaded at run time. The dashboard is at
   highest day; after a stage-1 or stage-2 import, no `as_of` read either.
 - `service/planner.py` — the daily plan (`best` and `start`): slots counted per group, rule 3
   checked on a deployment's whole set of upgrades, rule 4 filled with an exact search for
-  closing sets, leaving off exposures accepted on the plan's day.
+  closing sets, leaving off exposures accepted on the plan's day. The default planner's
+  valuation is bounded by work (search nodes per plan), so a plan is the same on any machine
+  and comes back well within a second; a wall-clock guard only stops the greedy choice on a
+  very slow machine.
 - `service/dashboard.py`, `service/static/dashboard.html` — the dashboard: one page, inline
   CSS and script, that reads `GET /summary` and `GET /exposures` with the token typed into it.
 - `service/rules.py` — names, ranges, fix-by days, weights and windows.
